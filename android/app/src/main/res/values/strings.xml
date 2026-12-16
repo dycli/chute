@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Chute</string>
+    <string name="tile_label">Push clipboard</string>
+    <string name="tile_subtitle">Chute</string>
+    <string name="widget_description">Recent items from your Chute clipboard</string>
+    <string name="widget_unconfigured_body">Connect to your server</string>
+    <string name="widget_setup_cta">Set up</string>
+    <string name="widget_empty_title">Nothing here yet</string>
+    <string name="widget_empty_body">Copy on Water or share to Chute.</string>
+    <string name="widget_token_rejected">Token rejected · Open Chute</string>
+    <string name="cd_push_clipboard">Push clipboard</string>
+    <string name="cd_refresh">Refresh</string>
+    <string name="cd_offline">Offline</string>
+    <string name="cd_copy">Copy</string>
+    <string name="cd_share">Share</string>
+    <string name="cd_open">Open</string>
+</resources>

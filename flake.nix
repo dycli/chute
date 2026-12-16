@@ -50,23 +50,30 @@
           doCheck = false;
           installPhase = "touch $out";
         });
-        rustfmt = pkgs.runCommand "chute-rustfmt" {
-          nativeBuildInputs = [
-            pkgs.cargo
-            pkgs.rustfmt
-          ];
-        } ''
-          cd ${source}
-          cargo fmt -- --check
-          touch $out
-        '';
+        rustfmt =
+          pkgs.runCommand "chute-rustfmt"
+            {
+              nativeBuildInputs = [
+                pkgs.cargo
+                pkgs.rustfmt
+              ];
+            }
+            ''
+              cd ${source}
+              cargo fmt -- --check
+              touch $out
+            '';
       });
 
-      devShells = each (pkgs: {
-        default = pkgs.mkShell {
-          inputsFrom = [ self.packages.${pkgs.stdenv.hostPlatform.system}.default ];
-          packages =
-            [
+      devShells = each (
+        pkgs:
+        let
+          system = pkgs.stdenv.hostPlatform.system;
+        in
+        {
+          default = pkgs.mkShell {
+            inputsFrom = [ self.packages.${system}.default ];
+            packages = [
               pkgs.cargo
               pkgs.clippy
               pkgs.rustc
@@ -75,8 +82,44 @@
             ++ nixpkgs.lib.optionals pkgs.stdenv.hostPlatform.isLinux [
               pkgs.wl-clipboard
             ];
-        };
-      });
+          };
+        }
+        // nixpkgs.lib.optionalAttrs (system == "x86_64-linux" || system == "aarch64-darwin") {
+          android =
+            let
+              androidPkgs = import nixpkgs {
+                inherit system;
+                config = {
+                  android_sdk.accept_license = true;
+                  allowUnfree = true;
+                };
+              };
+              platform = "37";
+              buildTools = "37.0.0";
+              android = androidPkgs.androidenv.composeAndroidPackages {
+                minPlatformVersion = platform;
+                maxPlatformVersion = platform;
+                buildToolsVersions = [ buildTools ];
+                includeNDK = false;
+                includeCmake = false;
+                includeEmulator = false;
+                includeSystemImages = false;
+              };
+              sdk = "${android.androidsdk}/libexec/android-sdk";
+            in
+            androidPkgs.mkShell {
+              packages = [
+                android.androidsdk
+                androidPkgs.gradle_9
+                androidPkgs.jdk21
+              ];
+              ANDROID_HOME = sdk;
+              ANDROID_SDK_ROOT = sdk;
+              JAVA_HOME = androidPkgs.jdk21.home;
+              GRADLE_OPTS = "-Dorg.gradle.project.android.aapt2FromMavenOverride=${sdk}/build-tools/${buildTools}/aapt2";
+            };
+        }
+      );
 
       formatter = each (pkgs: pkgs.nixfmt);
     };

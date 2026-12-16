@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp"
+    android:height="24dp"
+    android:viewportWidth="24"
+    android:viewportHeight="24">
+    <!-- Monochrome QS tile glyph: arrow rising into chute tray -->
+    <path
+        android:fillColor="@android:color/transparent"
+        android:pathData="M12,15 L12,5 M8,9 L12,5 L16,9"
+        android:strokeColor="#FFFFFF"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round"
+        android:strokeWidth="2.1" />
+    <path
+        android:fillColor="@android:color/transparent"
+        android:pathData="M4.5,14 L6,18.2 C6.4,19.3 7.4,20 8.5,20 L15.5,20 C16.6,20 17.6,19.3 18,18.2 L19.5,14"
+        android:strokeColor="#FFFFFF"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round"
+        android:strokeWidth="2.1" />
+</vector>

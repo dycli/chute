@@ -1,3 +1,10 @@
 /target
 /result
 /result-*
+/android/.gradle
+/android/build
+/android/app/build
+/android/local.properties
+*.apk
+*.p12
+*.password

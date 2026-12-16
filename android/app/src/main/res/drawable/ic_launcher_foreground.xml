@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Crisp chute drop-and-tray mark centered in the 72dp safe zone -->
+    <path
+        android:fillColor="#2A2019"
+        android:pathData="M54,28 L54,58 M42,47 L54,59 L66,47"
+        android:strokeColor="#2A2019"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round"
+        android:strokeWidth="6.5" />
+    <path
+        android:fillColor="@android:color/transparent"
+        android:pathData="M31,58 L35,73 C36,76.5 39,79 42.5,79 L65.5,79 C69,79 72,76.5 73,73 L77,58"
+        android:strokeColor="#2A2019"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round"
+        android:strokeWidth="6.5" />
+</vector>
