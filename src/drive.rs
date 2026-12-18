@@ -13,29 +13,53 @@ pub const CHUNK_SIZE: usize = 4 * 1024 * 1024;
 pub const TRASH_RETENTION_SECS: i64 = 30 * 24 * 3600;
 const MAX_PATH_LEN: usize = 1024;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Space {
     /// Auto-synced folder across desktops (Syncthing/Dropbox-style).
     Sync,
     /// On-demand cloud crate (permanently stored, never auto-downloaded).
     Vault,
+    /// Per-user isolated space (`u<id>:sync`, `u<id>:vault`) or shared folder (`shared-<slug>`).
+    Custom(String),
 }
 
 impl Space {
-    pub fn as_str(&self) -> &'static str {
+    pub fn as_str(&self) -> &str {
         match self {
             Space::Sync => "sync",
             Space::Vault => "vault",
+            Space::Custom(s) => s.as_str(),
         }
     }
 
     pub fn parse(s: &str) -> Result<Self> {
-        match s.trim().to_ascii_lowercase().as_str() {
+        let norm = s.trim().to_ascii_lowercase();
+        match norm.as_str() {
             "sync" => Ok(Space::Sync),
             "vault" | "crate" => Ok(Space::Vault),
+            other
+                if other.starts_with("shared-")
+                    || (other.starts_with('u')
+                        && (other.ends_with(":sync") || other.ends_with(":vault"))) =>
+            {
+                if other.len() > 80
+                    || !other.bytes().all(|b| {
+                        b.is_ascii_lowercase()
+                            || b.is_ascii_digit()
+                            || b == b'-'
+                            || b == b'_'
+                            || b == b':'
+                    })
+                {
+                    bail!("invalid drive space identifier '{other}'");
+                }
+                Ok(Space::Custom(other.to_owned()))
+            }
             other => {
-                bail!("unsupported drive space '{other}' (expected 'sync' or 'crate'/'vault')")
+                bail!(
+                    "unsupported drive space '{other}' (expected 'sync', 'crate'/'vault', or 'shared-*')"
+                )
             }
         }
     }
@@ -1049,7 +1073,7 @@ impl Store {
         Ok(out)
     }
 
-    /// Copies an ephemeral Stream item permanently into `sync` or `vault`.
+    /// Copies an ephemeral Stream item permanently into `sync`, `vault`, or a shared space.
     pub fn promote_stream_item(
         &self,
         item_id: i64,
@@ -1057,7 +1081,18 @@ impl Store {
         dest_path: Option<&str>,
         device: &str,
     ) -> Result<DriveNode> {
-        let Some(content) = self.get_item_content(item_id)? else {
+        self.promote_stream_item_for_user(1, item_id, space, dest_path, device)
+    }
+
+    pub fn promote_stream_item_for_user(
+        &self,
+        owner_id: i64,
+        item_id: i64,
+        space: Space,
+        dest_path: Option<&str>,
+        device: &str,
+    ) -> Result<DriveNode> {
+        let Some(content) = self.get_item_content_for_user(owner_id, item_id)? else {
             bail!("stream item #{item_id} not found");
         };
         let bytes = match content.source {
@@ -1109,7 +1144,7 @@ impl Store {
         label: Option<&str>,
     ) -> Result<ShareRecord> {
         let norm = normalize_drive_path(path)?;
-        let Some(node) = self.get_drive_node(space, &norm, false)? else {
+        let Some(node) = self.get_drive_node(space.clone(), &norm, false)? else {
             bail!("path '{norm}' does not exist in {}", space.as_str());
         };
         let now = unix_now();

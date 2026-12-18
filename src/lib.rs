@@ -10,6 +10,8 @@
 //! - Programmatic client & 3-way sync via [`ChuteClient`] and [`sync::run_sync_daemon_until`].
 //! - In-process AI tool execution via [`mcp::tools`] and [`mcp::call_tool`].
 
+pub mod accounts;
+pub mod api_v3;
 pub mod client;
 pub mod clipboard;
 pub mod config;
@@ -20,8 +22,10 @@ pub mod public_share;
 pub mod server;
 pub mod store;
 pub mod sync;
+pub mod vault;
 pub mod watch;
 
+pub use accounts::{AuthUser, SharedSpaceInfo, TailscaleWhoIs, UserRecord};
 pub use client::ChuteClient;
 pub use config::Config;
 pub use crypto::ChunkCipher;
@@ -29,3 +33,6 @@ pub use drive::{DriveNode, ShareRecord, Space, UploadRequestRecord};
 pub use public_share::{build_public_router, public_routes};
 pub use server::{AppState, SseMessage, build_router};
 pub use store::{ItemMeta, Store};
+pub use vault::{
+    AgentSecretRef, VaultApprovalRecord, VaultItemEnvelope, VaultProfile, VaultSummary,
+};

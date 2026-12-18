@@ -228,6 +228,8 @@ impl Store {
         }
 
         crate::drive::init_drive_schema(&conn)?;
+        crate::accounts::init_accounts_schema(&conn)?;
+        crate::vault::init_vault_schema(&conn)?;
 
         Ok(Self {
             conn: Mutex::new(conn),
@@ -304,6 +306,29 @@ impl Store {
         source_device: String,
         target_device: Option<String>,
     ) -> Result<InsertOutcome> {
+        self.store_text_for_user(
+            1,
+            text,
+            requested_kind,
+            mime,
+            filename,
+            source_device,
+            target_device,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn store_text_for_user(
+        &self,
+        owner_id: i64,
+        text: String,
+        requested_kind: Option<&str>,
+        mime: Option<&str>,
+        filename: Option<&str>,
+        source_device: String,
+        target_device: Option<String>,
+    ) -> Result<InsertOutcome> {
         let now = unix_now();
         let kind = classify_text_kind(&text, requested_kind)?;
         let mime = mime
@@ -319,20 +344,23 @@ impl Store {
         if bytes.len() <= INLINE_TEXT_MAX_BYTES {
             let sha256 = sha256_hex(bytes);
             let expires_at = compute_expiry(now, self.ttl_secs);
-            return self.insert_item(NewItem {
-                kind,
-                mime,
-                filename,
-                size,
-                sha256,
-                preview,
-                text_body: Some(text),
-                blob_path: None,
-                source_device,
-                target_device,
-                created_at: now,
-                expires_at,
-            });
+            return self.insert_item_for_user(
+                owner_id,
+                NewItem {
+                    kind,
+                    mime,
+                    filename,
+                    size,
+                    sha256,
+                    preview,
+                    text_body: Some(text),
+                    blob_path: None,
+                    source_device,
+                    target_device,
+                    created_at: now,
+                    expires_at,
+                },
+            );
         }
 
         let mut stage = self.begin_blob(u64::MAX).await?;
@@ -342,20 +370,23 @@ impl Store {
             .map_err(|e| anyhow::anyhow!(e))?;
         let staged = stage.finish(&self.blobs_dir).await?;
         let expires_at = compute_expiry(now, self.blob_ttl_secs);
-        self.insert_item(NewItem {
-            kind,
-            mime,
-            filename,
-            size: staged.size,
-            sha256: staged.sha256,
-            preview,
-            text_body: None,
-            blob_path: Some(staged.rel_path),
-            source_device,
-            target_device,
-            created_at: now,
-            expires_at,
-        })
+        self.insert_item_for_user(
+            owner_id,
+            NewItem {
+                kind,
+                mime,
+                filename,
+                size: staged.size,
+                sha256: staged.sha256,
+                preview,
+                text_body: None,
+                blob_path: Some(staged.rel_path),
+                source_device,
+                target_device,
+                created_at: now,
+                expires_at,
+            },
+        )
     }
 
     pub fn store_staged_blob(
@@ -366,11 +397,33 @@ impl Store {
         filename: Option<String>,
         source_device: String,
     ) -> Result<InsertOutcome> {
-        self.store_staged_blob_targeted(staged, kind, mime, filename, source_device, None)
+        self.store_staged_blob_for_user(1, staged, kind, mime, filename, source_device, None)
     }
 
     pub fn store_staged_blob_targeted(
         &self,
+        staged: StagedBlob,
+        kind: &str,
+        mime: String,
+        filename: Option<String>,
+        source_device: String,
+        target_device: Option<String>,
+    ) -> Result<InsertOutcome> {
+        self.store_staged_blob_for_user(
+            1,
+            staged,
+            kind,
+            mime,
+            filename,
+            source_device,
+            target_device,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn store_staged_blob_for_user(
+        &self,
+        owner_id: i64,
         staged: StagedBlob,
         kind: &str,
         mime: String,
@@ -385,31 +438,38 @@ impl Store {
         let preview = make_binary_preview(&safe_name, staged.size);
         let expires_at = compute_expiry(now, self.blob_ttl_secs);
 
-        self.insert_item(NewItem {
-            kind,
-            mime,
-            filename: Some(safe_name),
-            size: staged.size,
-            sha256: staged.sha256,
-            preview,
-            text_body: None,
-            blob_path: Some(staged.rel_path),
-            source_device,
-            target_device,
-            created_at: now,
-            expires_at,
-        })
+        self.insert_item_for_user(
+            owner_id,
+            NewItem {
+                kind,
+                mime,
+                filename: Some(safe_name),
+                size: staged.size,
+                sha256: staged.sha256,
+                preview,
+                text_body: None,
+                blob_path: Some(staged.rel_path),
+                source_device,
+                target_device,
+                created_at: now,
+                expires_at,
+            },
+        )
     }
 
     pub fn insert_item(&self, item: NewItem) -> Result<InsertOutcome> {
+        self.insert_item_for_user(1, item)
+    }
+
+    pub fn insert_item_for_user(&self, owner_id: i64, item: NewItem) -> Result<InsertOutcome> {
         let mut conn = self.conn.lock().expect("store mutex poisoned");
         let tx = conn.transaction()?;
 
         let latest: Option<ItemMeta> = tx
             .query_row(
                 "SELECT id, kind, mime, filename, size, sha256, preview, text_body, source_device, target_device, created_at, expires_at
-                 FROM items ORDER BY id DESC LIMIT 1",
-                [],
+                 FROM items WHERE owner_id = ?1 ORDER BY id DESC LIMIT 1",
+                [owner_id],
                 row_to_meta_with_text,
             )
             .optional()?;
@@ -428,14 +488,15 @@ impl Store {
         }
 
         tx.execute(
-            "DELETE FROM items WHERE sha256 = ?1 AND kind = ?2 AND filename IS ?3 AND target_device IS ?4",
-            params![item.sha256, item.kind, item.filename, item.target_device],
+            "DELETE FROM items WHERE owner_id = ?1 AND sha256 = ?2 AND kind = ?3 AND filename IS ?4 AND target_device IS ?5",
+            params![owner_id, item.sha256, item.kind, item.filename, item.target_device],
         )?;
 
         tx.execute(
-            "INSERT INTO items(kind, mime, filename, size, sha256, preview, text_body, blob_path, source_device, target_device, created_at, expires_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+            "INSERT INTO items(owner_id, kind, mime, filename, size, sha256, preview, text_body, blob_path, source_device, target_device, created_at, expires_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
             params![
+                owner_id,
                 item.kind,
                 item.mime,
                 item.filename,
@@ -482,6 +543,16 @@ impl Store {
         before: Option<i64>,
         query: Option<&str>,
     ) -> Result<Vec<ItemMeta>> {
+        self.list_items_for_user(1, limit, before, query)
+    }
+
+    pub fn list_items_for_user(
+        &self,
+        owner_id: i64,
+        limit: usize,
+        before: Option<i64>,
+        query: Option<&str>,
+    ) -> Result<Vec<ItemMeta>> {
         let limit = limit.clamp(1, 200) as i64;
         let conn = self.conn.lock().expect("store mutex poisoned");
 
@@ -496,15 +567,19 @@ impl Store {
                 let mut stmt = conn.prepare(
                     "SELECT id, kind, mime, filename, size, sha256, preview, source_device, target_device, created_at, expires_at
                      FROM items
-                     WHERE id < ?1
-                       AND (LOWER(preview) LIKE ?2 ESCAPE '\\'
-                            OR LOWER(COALESCE(filename, '')) LIKE ?2 ESCAPE '\\'
-                            OR LOWER(COALESCE(text_body, '')) LIKE ?2 ESCAPE '\\'
-                            OR LOWER(source_device) LIKE ?2 ESCAPE '\\')
+                     WHERE owner_id = ?1
+                       AND id < ?2
+                       AND (LOWER(preview) LIKE ?3 ESCAPE '\\'
+                            OR LOWER(COALESCE(filename, '')) LIKE ?3 ESCAPE '\\'
+                            OR LOWER(COALESCE(text_body, '')) LIKE ?3 ESCAPE '\\'
+                            OR LOWER(source_device) LIKE ?3 ESCAPE '\\')
                      ORDER BY id DESC
-                     LIMIT ?3",
+                     LIMIT ?4",
                 )?;
-                let rows = stmt.query_map(params![before_id, pattern, limit], row_to_meta_list)?;
+                let rows = stmt.query_map(
+                    params![owner_id, before_id, pattern, limit],
+                    row_to_meta_list,
+                )?;
                 for row in rows {
                     items.push(row?);
                 }
@@ -513,11 +588,11 @@ impl Store {
                 let mut stmt = conn.prepare(
                     "SELECT id, kind, mime, filename, size, sha256, preview, source_device, target_device, created_at, expires_at
                      FROM items
-                     WHERE id < ?1
+                     WHERE owner_id = ?1 AND id < ?2
                      ORDER BY id DESC
-                     LIMIT ?2",
+                     LIMIT ?3",
                 )?;
-                let rows = stmt.query_map(params![before_id, limit], row_to_meta_list)?;
+                let rows = stmt.query_map(params![owner_id, before_id, limit], row_to_meta_list)?;
                 for row in rows {
                     items.push(row?);
                 }
@@ -526,14 +601,15 @@ impl Store {
                 let mut stmt = conn.prepare(
                     "SELECT id, kind, mime, filename, size, sha256, preview, source_device, target_device, created_at, expires_at
                      FROM items
-                     WHERE LOWER(preview) LIKE ?1 ESCAPE '\\'
-                        OR LOWER(COALESCE(filename, '')) LIKE ?1 ESCAPE '\\'
-                        OR LOWER(COALESCE(text_body, '')) LIKE ?1 ESCAPE '\\'
-                        OR LOWER(source_device) LIKE ?1 ESCAPE '\\'
+                     WHERE owner_id = ?1
+                       AND (LOWER(preview) LIKE ?2 ESCAPE '\\'
+                            OR LOWER(COALESCE(filename, '')) LIKE ?2 ESCAPE '\\'
+                            OR LOWER(COALESCE(text_body, '')) LIKE ?2 ESCAPE '\\'
+                            OR LOWER(source_device) LIKE ?2 ESCAPE '\\')
                      ORDER BY id DESC
-                     LIMIT ?2",
+                     LIMIT ?3",
                 )?;
-                let rows = stmt.query_map(params![pattern, limit], row_to_meta_list)?;
+                let rows = stmt.query_map(params![owner_id, pattern, limit], row_to_meta_list)?;
                 for row in rows {
                     items.push(row?);
                 }
@@ -542,10 +618,11 @@ impl Store {
                 let mut stmt = conn.prepare(
                     "SELECT id, kind, mime, filename, size, sha256, preview, source_device, target_device, created_at, expires_at
                      FROM items
+                     WHERE owner_id = ?1
                      ORDER BY id DESC
-                     LIMIT ?1",
+                     LIMIT ?2",
                 )?;
-                let rows = stmt.query_map(params![limit], row_to_meta_list)?;
+                let rows = stmt.query_map(params![owner_id, limit], row_to_meta_list)?;
                 for row in rows {
                     items.push(row?);
                 }
@@ -555,12 +632,16 @@ impl Store {
     }
 
     pub fn get_item(&self, id: i64) -> Result<Option<ItemMeta>> {
+        self.get_item_for_user(1, id)
+    }
+
+    pub fn get_item_for_user(&self, owner_id: i64, id: i64) -> Result<Option<ItemMeta>> {
         let conn = self.conn.lock().expect("store mutex poisoned");
         let row: Option<(ItemMeta, Option<String>)> = conn
             .query_row(
                 "SELECT id, kind, mime, filename, size, sha256, preview, text_body, blob_path, source_device, target_device, created_at, expires_at
-                 FROM items WHERE id = ?1",
-                [id],
+                 FROM items WHERE id = ?1 AND owner_id = ?2",
+                params![id, owner_id],
                 |r| {
                     let kind: String = r.get(1)?;
                     let size = r.get::<_, i64>(4)?.max(0) as u64;
@@ -610,12 +691,16 @@ impl Store {
     }
 
     pub fn get_item_content(&self, id: i64) -> Result<Option<ItemContent>> {
+        self.get_item_content_for_user(1, id)
+    }
+
+    pub fn get_item_content_for_user(&self, owner_id: i64, id: i64) -> Result<Option<ItemContent>> {
         let conn = self.conn.lock().expect("store mutex poisoned");
         let row: Option<(ItemMeta, Option<String>, Option<String>)> = conn
             .query_row(
                 "SELECT id, kind, mime, filename, size, sha256, preview, text_body, blob_path, source_device, target_device, created_at, expires_at
-                 FROM items WHERE id = ?1",
-                [id],
+                 FROM items WHERE id = ?1 AND owner_id = ?2",
+                params![id, owner_id],
                 |r| {
                     let kind: String = r.get(1)?;
                     let size = r.get::<_, i64>(4)?.max(0) as u64;
@@ -658,13 +743,19 @@ impl Store {
     }
 
     pub fn delete_item(&self, id: i64) -> Result<bool> {
+        self.delete_item_for_user(1, id)
+    }
+
+    pub fn delete_item_for_user(&self, owner_id: i64, id: i64) -> Result<bool> {
         let orphan_blob = {
             let mut conn = self.conn.lock().expect("store mutex poisoned");
             let tx = conn.transaction()?;
             let blob_path: Option<Option<String>> = tx
-                .query_row("SELECT blob_path FROM items WHERE id = ?1", [id], |r| {
-                    r.get(0)
-                })
+                .query_row(
+                    "SELECT blob_path FROM items WHERE id = ?1 AND owner_id = ?2",
+                    params![id, owner_id],
+                    |r| r.get(0),
+                )
                 .optional()?;
 
             let Some(blob_path) = blob_path else {
@@ -672,7 +763,10 @@ impl Store {
                 return Ok(false);
             };
 
-            tx.execute("DELETE FROM items WHERE id = ?1", [id])?;
+            tx.execute(
+                "DELETE FROM items WHERE id = ?1 AND owner_id = ?2",
+                params![id, owner_id],
+            )?;
 
             let orphan = if let Some(rel) = blob_path {
                 let refs: i64 = tx.query_row(
@@ -695,11 +789,19 @@ impl Store {
     }
 
     pub fn clear_all(&self) -> Result<()> {
-        {
+        self.clear_all_for_user(1)
+    }
+
+    pub fn clear_all_for_user(&self, owner_id: i64) -> Result<()> {
+        let referenced = {
             let conn = self.conn.lock().expect("store mutex poisoned");
-            conn.execute("DELETE FROM items", [])?;
-        }
-        self.gc_blobs(&HashSet::new())?;
+            conn.execute("DELETE FROM items WHERE owner_id = ?1", [owner_id])?;
+            let mut stmt =
+                conn.prepare("SELECT DISTINCT blob_path FROM items WHERE blob_path IS NOT NULL")?;
+            stmt.query_map([], |r| r.get::<_, String>(0))?
+                .collect::<std::result::Result<HashSet<_>, _>>()?
+        };
+        self.gc_blobs(&referenced)?;
         Ok(())
     }
 

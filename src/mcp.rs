@@ -2,7 +2,7 @@
 //! exposing Chute's 3 baskets (Drop/Clipboard, Sync, Crate) and share links
 //! over the Chute HTTP API.
 
-use crate::client::{ChuteClient, DriveCommitResult};
+use crate::client::{ChuteClient, DriveCommitResult, run_with_injected_secrets};
 use crate::config::Config;
 use crate::drive::Space;
 use crate::store::{default_filename_for_mime, format_bytes, unique_download_path};
@@ -16,11 +16,12 @@ const SMALL_BINARY_PREVIEW_MAX: u64 = 4096;
 const DRIVE_INLINE_TEXT_MAX: usize = 65_536;
 
 pub const RULES: &str = "\
-Chute is the all-in-one cross-device clipboard, instant AirDrop, Sync folder, on-demand Crate, and file sharing service.
-- Drop (Clipboard & AirDrop): clipboard_list, clipboard_read, clipboard_push (supports target_device to drop directly to a specific device), devices_list.
-- Sync (space='sync'): auto-synced permanent files across desktops.
-- Crate (space='crate' or 'vault'): permanent on-demand cloud storage, never auto-downloaded to laptops/phone.
-Use drive_list, drive_read, drive_put, drive_move (instant zero-reupload move within or across sync <-> crate), and drive_share (create public download links).";
+Chute is the all-in-one cross-device clipboard, instant AirDrop, Sync folder, on-demand Crate, Shared Folders, Zero-Knowledge Vault, and file sharing service.
+- Drop (Clipboard & AirDrop): clipboard_list, clipboard_read, clipboard_push (supports target_device), devices_list.
+- Sync / Crate / Shared Folders: spaces_list, drive_list, drive_read, drive_put, drive_move, drive_share (space can be 'sync', 'crate', or 'shared-<slug>').
+- Zero-Knowledge Vault (1Password Environments + Anomaly JIT approval model):
+  - vault_list_refs lists ONLY agent-opted secret metadata & references (NEVER raw secret values).
+  - vault_run_with_secrets requests live multi-device approval from the user, injects approved secrets into a command's environment variables, and redacts secret values from stdout/stderr so raw credentials never enter the LLM context.";
 
 pub fn tools() -> Value {
     let schema = |props: Value, req: &[&str]| {
@@ -176,6 +177,46 @@ pub fn tools() -> Value {
                     "label": { "type": "string", "description": "Optional human label for the share" }
                 }),
                 &["space", "path"]
+            ),
+            "annotations": {
+                "readOnlyHint": false,
+                "destructiveHint": false,
+                "openWorldHint": true
+            }
+        },
+        {
+            "name": "spaces_list",
+            "description": "List shared folders (spaces) the current user belongs to, along with role and personal Sync/Crate mode.",
+            "inputSchema": schema(json!({}), &[]),
+            "annotations": {
+                "readOnlyHint": true,
+                "destructiveHint": false,
+                "openWorldHint": false
+            }
+        },
+        {
+            "name": "vault_list_refs",
+            "description": "List agent-eligible secret references in Chute Vault (metadata and env var names ONLY — never returns raw secret values).",
+            "inputSchema": schema(json!({}), &[]),
+            "annotations": {
+                "readOnlyHint": true,
+                "destructiveHint": false,
+                "openWorldHint": false
+            }
+        },
+        {
+            "name": "vault_run_with_secrets",
+            "description": "Request live multi-device approval from the user for a Chute Vault secret, inject the approved values directly into a command's environment variables, and return redacted stdout/stderr so raw secrets never enter context.",
+            "inputSchema": schema(
+                json!({
+                    "item_id": { "type": "string", "description": "Vault item_id from vault_list_refs" },
+                    "fields": { "type": "array", "items": { "type": "string" }, "description": "Optional field/env names to inject (defaults to item's mapped env vars)" },
+                    "reason": { "type": "string", "description": "Clear human-readable reason shown in the multi-device approval prompt" },
+                    "program": { "type": "string", "description": "Executable to run with injected environment variables" },
+                    "args": { "type": "array", "items": { "type": "string" }, "description": "Arguments passed to program" },
+                    "timeout_secs": { "type": "integer", "description": "Seconds to wait for user approval (default 90)" }
+                }),
+                &["item_id", "reason", "program"]
             ),
             "annotations": {
                 "readOnlyHint": false,
@@ -387,7 +428,7 @@ pub async fn call_tool(
             let recursive = args["recursive"].as_bool().unwrap_or(false);
             let query = args["query"].as_str();
             let nodes = client
-                .drive_list(space, prefix, recursive, query)
+                .drive_list(space.clone(), prefix, recursive, query)
                 .await
                 .map_err(|e| format!("drive_list failed: {e}"))?;
             if nodes.is_empty() {
@@ -428,7 +469,7 @@ pub async fn call_tool(
             if let Some(dest_str) = save_to {
                 let dest = PathBuf::from(dest_str);
                 let n = client
-                    .drive_download_to_file(space, path, &dest)
+                    .drive_download_to_file(space.clone(), path, &dest)
                     .await
                     .map_err(|e| format!("drive_read save failed: {e}"))?;
                 return Ok(format!(
@@ -441,7 +482,7 @@ pub async fn call_tool(
             }
 
             let bytes = client
-                .drive_download_bytes(space, path)
+                .drive_download_bytes(space.clone(), path)
                 .await
                 .map_err(|e| format!("drive_read failed: {e}"))?;
             if bytes.len() > DRIVE_INLINE_TEXT_MAX {
@@ -530,7 +571,7 @@ pub async fn call_tool(
                 .ok_or_else(|| "drive_move requires 'to_path'".to_owned())?;
             let mcp_client = client.with_device("bridge-mcp");
             let node = mcp_client
-                .drive_move(from_space, from_path, to_space, to_path)
+                .drive_move(from_space.clone(), from_path, to_space, to_path)
                 .await
                 .map_err(|e| format!("drive_move failed: {e}"))?;
             Ok(format!(
@@ -573,6 +614,100 @@ pub async fn call_tool(
             Ok(format!(
                 "Share link created: {}\nspace: {}\npath: {}\nid: {}",
                 created.url, created.share.space, created.share.path, created.share.id
+            ))
+        }
+        "spaces_list" => {
+            let spaces = client
+                .list_spaces()
+                .await
+                .map_err(|e| format!("spaces_list failed: {e}"))?;
+            if spaces.is_empty() {
+                return Ok("No shared spaces found.".to_owned());
+            }
+            let lines: Vec<String> = spaces
+                .into_iter()
+                .map(|s| {
+                    format!(
+                        "{} ({}) role={} mode={} members={}",
+                        s.id,
+                        s.name,
+                        s.my_role,
+                        s.my_sync_mode,
+                        s.members.len()
+                    )
+                })
+                .collect();
+            Ok(lines.join("\n"))
+        }
+        "vault_list_refs" => {
+            let refs = client
+                .vault_agent_refs()
+                .await
+                .map_err(|e| format!("vault_list_refs failed: {e}"))?;
+            if refs.is_empty() {
+                return Ok(
+                    "No agent-eligible vault items found (items default to policy='never')."
+                        .to_owned(),
+                );
+            }
+            let lines: Vec<String> = refs
+                .into_iter()
+                .map(|r| {
+                    format!(
+                        "{} [{}] {} policy={} env={:?} ref={}",
+                        r.item_id, r.kind, r.label, r.policy, r.env_keys, r.reference
+                    )
+                })
+                .collect();
+            Ok(lines.join("\n"))
+        }
+        "vault_run_with_secrets" => {
+            let item_id = args["item_id"]
+                .as_str()
+                .filter(|s| !s.trim().is_empty())
+                .ok_or_else(|| "vault_run_with_secrets requires 'item_id'".to_owned())?;
+            let reason = args["reason"]
+                .as_str()
+                .filter(|s| !s.trim().is_empty())
+                .ok_or_else(|| "vault_run_with_secrets requires 'reason'".to_owned())?;
+            let program = args["program"]
+                .as_str()
+                .filter(|s| !s.trim().is_empty())
+                .ok_or_else(|| "vault_run_with_secrets requires 'program'".to_owned())?;
+            let fields: Vec<String> = args["fields"]
+                .as_array()
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|v| v.as_str().map(str::to_owned))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let cmd_args: Vec<String> = args["args"]
+                .as_array()
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|v| v.as_str().map(str::to_owned))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let timeout = args["timeout_secs"].as_u64().unwrap_or(90).clamp(10, 300);
+
+            let secrets = client
+                .vault_request_approval_and_wait(
+                    item_id,
+                    &fields,
+                    reason,
+                    "inject_only",
+                    "bridge-mcp",
+                    timeout,
+                )
+                .await
+                .map_err(|e| format!("vault approval failed: {e}"))?;
+            let (code, stdout, stderr) = run_with_injected_secrets(program, &cmd_args, &secrets)
+                .await
+                .map_err(|e| format!("command execution failed: {e}"))?;
+            Ok(format!(
+                "exit_code: {code}\nstdout:\n{stdout}\nstderr:\n{stderr}"
             ))
         }
         other => Err(format!("no such tool: {other}")),

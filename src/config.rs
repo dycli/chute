@@ -21,6 +21,8 @@ pub struct Config {
     pub public_listen: Option<String>,
     pub public_url: Option<String>,
     pub encryption_key_file: Option<PathBuf>,
+    pub tailscale_socket: Option<PathBuf>,
+    pub admin_tailscale: Option<String>,
     pub max_bytes: u64,
     pub ttl_secs: i64,
     pub blob_ttl_secs: i64,
@@ -40,6 +42,8 @@ struct FileConfig {
     public_listen: Option<String>,
     public_url: Option<String>,
     encryption_key_file: Option<String>,
+    tailscale_socket: Option<String>,
+    admin_tailscale: Option<String>,
     max_bytes: Option<u64>,
     ttl_secs: Option<i64>,
     blob_ttl_secs: Option<i64>,
@@ -111,6 +115,18 @@ impl Config {
             .or_else(|| non_empty(file_cfg.encryption_key_file.as_ref()))
             .map(|p| expand_tilde(&p, home.as_deref()));
 
+        let tailscale_socket = non_empty(env.get("CHUTE_TAILSCALE_SOCKET"))
+            .or_else(|| non_empty(file_cfg.tailscale_socket.as_ref()))
+            .map(|p| expand_tilde(&p, home.as_deref()))
+            .or_else(|| {
+                let default = PathBuf::from("/run/tailscale/tailscaled.sock");
+                default.exists().then_some(default)
+            });
+
+        let admin_tailscale = non_empty(env.get("CHUTE_ADMIN_TAILSCALE"))
+            .or_else(|| non_empty(file_cfg.admin_tailscale.as_ref()))
+            .map(|s| s.to_ascii_lowercase());
+
         let max_bytes = parse_env_u64(env, "CHUTE_MAX_BYTES")?
             .or(file_cfg.max_bytes)
             .unwrap_or(DEFAULT_MAX_BYTES);
@@ -138,6 +154,8 @@ impl Config {
             public_listen,
             public_url,
             encryption_key_file,
+            tailscale_socket,
+            admin_tailscale,
             max_bytes,
             ttl_secs,
             blob_ttl_secs,

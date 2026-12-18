@@ -1,7 +1,11 @@
+use crate::accounts::{SharedSpaceInfo, UserRecord, UserTokenRecord};
 use crate::drive::{
     CHUNK_SIZE, ChangesFeed, CommitInput, DriveNode, ShareRecord, Space, UploadRequestRecord,
 };
 use crate::store::{ItemMeta, sha256_hex};
+use crate::vault::{
+    AgentSecretRef, VaultApprovalRecord, ecdh_open_with_private_key, generate_p256_keypair,
+};
 use anyhow::{Context, Result, bail};
 use futures_util::StreamExt;
 use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
@@ -794,6 +798,264 @@ impl ChuteClient {
         let resp = check_status(resp).await?;
         Ok(resp.json().await?)
     }
+
+    // =========================================================================
+    // ACCOUNTS, TOKENS, SHARED SPACES, AND ZERO-KNOWLEDGE VAULT APPROVALS
+    // =========================================================================
+
+    pub async fn list_users(&self) -> Result<Vec<UserRecord>> {
+        let resp = self
+            .http
+            .get(format!("{}/api/users", self.base_url))
+            .header(AUTHORIZATION, self.bearer())
+            .send()
+            .await?;
+        let resp = check_status(resp).await?;
+        let v: serde_json::Value = resp.json().await?;
+        Ok(serde_json::from_value(v["users"].clone())?)
+    }
+
+    pub async fn create_user(
+        &self,
+        handle: &str,
+        display_name: Option<&str>,
+        tailscale_login: Option<&str>,
+        role: Option<&str>,
+    ) -> Result<UserRecord> {
+        let resp = self
+            .http
+            .post(format!("{}/api/users", self.base_url))
+            .header(AUTHORIZATION, self.bearer())
+            .json(&json!({
+                "handle": handle,
+                "display_name": display_name,
+                "tailscale_login": tailscale_login,
+                "role": role,
+            }))
+            .send()
+            .await?;
+        let resp = check_status(resp).await?;
+        Ok(resp.json().await?)
+    }
+
+    pub async fn delete_user(&self, user_id: i64) -> Result<()> {
+        let resp = self
+            .http
+            .delete(format!("{}/api/users/{user_id}", self.base_url))
+            .header(AUTHORIZATION, self.bearer())
+            .send()
+            .await?;
+        let _ = check_status(resp).await?;
+        Ok(())
+    }
+
+    pub async fn list_tokens(&self) -> Result<Vec<UserTokenRecord>> {
+        let resp = self
+            .http
+            .get(format!("{}/api/tokens", self.base_url))
+            .header(AUTHORIZATION, self.bearer())
+            .send()
+            .await?;
+        let resp = check_status(resp).await?;
+        let v: serde_json::Value = resp.json().await?;
+        Ok(serde_json::from_value(v["tokens"].clone())?)
+    }
+
+    pub async fn create_token(&self, label: &str) -> Result<(UserTokenRecord, String)> {
+        let resp = self
+            .http
+            .post(format!("{}/api/tokens", self.base_url))
+            .header(AUTHORIZATION, self.bearer())
+            .json(&json!({ "label": label }))
+            .send()
+            .await?;
+        let resp = check_status(resp).await?;
+        let v: serde_json::Value = resp.json().await?;
+        let rec: UserTokenRecord = serde_json::from_value(v["record"].clone())?;
+        let tok = v["token"]
+            .as_str()
+            .context("missing token in response")?
+            .to_owned();
+        Ok((rec, tok))
+    }
+
+    pub async fn revoke_token(&self, token_id: i64) -> Result<()> {
+        let resp = self
+            .http
+            .delete(format!("{}/api/tokens/{token_id}", self.base_url))
+            .header(AUTHORIZATION, self.bearer())
+            .send()
+            .await?;
+        let _ = check_status(resp).await?;
+        Ok(())
+    }
+
+    pub async fn list_spaces(&self) -> Result<Vec<SharedSpaceInfo>> {
+        let resp = self
+            .http
+            .get(format!("{}/api/spaces", self.base_url))
+            .header(AUTHORIZATION, self.bearer())
+            .send()
+            .await?;
+        let resp = check_status(resp).await?;
+        let v: serde_json::Value = resp.json().await?;
+        Ok(serde_json::from_value(v["spaces"].clone())?)
+    }
+
+    pub async fn create_space(
+        &self,
+        name: &str,
+        sync_mode: Option<&str>,
+    ) -> Result<SharedSpaceInfo> {
+        let resp = self
+            .http
+            .post(format!("{}/api/spaces", self.base_url))
+            .header(AUTHORIZATION, self.bearer())
+            .json(&json!({ "name": name, "sync_mode": sync_mode }))
+            .send()
+            .await?;
+        let resp = check_status(resp).await?;
+        Ok(resp.json().await?)
+    }
+
+    pub async fn add_space_member(
+        &self,
+        space_id: &str,
+        handle: &str,
+        role: &str,
+    ) -> Result<SharedSpaceInfo> {
+        let resp = self
+            .http
+            .post(format!("{}/api/spaces/{space_id}/members", self.base_url))
+            .header(AUTHORIZATION, self.bearer())
+            .json(&json!({ "handle": handle, "role": role }))
+            .send()
+            .await?;
+        let resp = check_status(resp).await?;
+        Ok(resp.json().await?)
+    }
+
+    pub async fn set_space_mode(&self, space_id: &str, sync_mode: &str) -> Result<()> {
+        let resp = self
+            .http
+            .patch(format!("{}/api/spaces/{space_id}/mode", self.base_url))
+            .header(AUTHORIZATION, self.bearer())
+            .json(&json!({ "sync_mode": sync_mode }))
+            .send()
+            .await?;
+        let _ = check_status(resp).await?;
+        Ok(())
+    }
+
+    pub async fn vault_agent_refs(&self) -> Result<Vec<AgentSecretRef>> {
+        let resp = self
+            .http
+            .get(format!("{}/api/vault/agent-refs", self.base_url))
+            .header(AUTHORIZATION, self.bearer())
+            .send()
+            .await?;
+        let resp = check_status(resp).await?;
+        let v: serde_json::Value = resp.json().await?;
+        Ok(serde_json::from_value(v["refs"].clone())?)
+    }
+
+    /// Requests JIT multi-device approval for a vault item using an ephemeral P-256 ECDH keypair.
+    /// Waits up to `timeout_secs` for the user to tap Approve on any unlocked device, then opens
+    /// the client-sealed response locally (the Chute server never sees plaintext).
+    pub async fn vault_request_approval_and_wait(
+        &self,
+        item_id: &str,
+        fields: &[String],
+        reason: &str,
+        mode: &str,
+        requester_agent: &str,
+        timeout_secs: u64,
+    ) -> Result<std::collections::HashMap<String, String>> {
+        let (eph_pub, eph_priv) = generate_p256_keypair()?;
+        let create_resp = self
+            .http
+            .post(format!("{}/api/vault/approvals", self.base_url))
+            .header(AUTHORIZATION, self.bearer())
+            .json(&json!({
+                "item_id": item_id,
+                "requester_device": self.device,
+                "requester_agent": requester_agent,
+                "mode": mode,
+                "fields": fields,
+                "reason": reason,
+                "ephemeral_pubkey_spki": eph_pub,
+                "ttl_secs": timeout_secs as i64,
+            }))
+            .send()
+            .await?;
+        let create_resp = check_status(create_resp).await?;
+        let created: VaultApprovalRecord = create_resp.json().await?;
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(timeout_secs);
+        loop {
+            let poll = self
+                .http
+                .get(format!(
+                    "{}/api/vault/approvals/{}",
+                    self.base_url, created.id
+                ))
+                .header(AUTHORIZATION, self.bearer())
+                .send()
+                .await?;
+            let poll = check_status(poll).await?;
+            let rec: VaultApprovalRecord = poll.json().await?;
+            match rec.status.as_str() {
+                "approved" => {
+                    let sealed = rec
+                        .sealed_response
+                        .context("approved response missing sealed payload")?;
+                    let plain = ecdh_open_with_private_key(&eph_priv, &sealed)?;
+                    let map: std::collections::HashMap<String, String> =
+                        serde_json::from_slice(&plain)
+                            .context("parsing approved secret key-value map")?;
+                    return Ok(map);
+                }
+                "denied" => bail!("secret approval request {} was denied by user", created.id),
+                "expired" => bail!("secret approval request {} expired", created.id),
+                _ => {}
+            }
+            if tokio::time::Instant::now() >= deadline {
+                bail!(
+                    "timed out waiting for user approval on request {} (open Chute to approve)",
+                    created.id
+                );
+            }
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+    }
+}
+
+/// Runs a subprocess with `secrets` injected directly into environment variables and
+/// redacts every secret value from stdout and stderr so callers / LLMs never see raw plaintext.
+pub async fn run_with_injected_secrets(
+    program: &str,
+    args: &[String],
+    secrets: &std::collections::HashMap<String, String>,
+) -> Result<(i32, String, String)> {
+    let mut cmd = tokio::process::Command::new(program);
+    cmd.args(args);
+    for (k, v) in secrets {
+        cmd.env(k, v);
+    }
+    let output = cmd
+        .output()
+        .await
+        .with_context(|| format!("spawning '{program}' with injected secrets"))?;
+    let mut stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+    let mut stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+    for v in secrets.values() {
+        if v.len() >= 4 {
+            stdout = stdout.replace(v, "[REDACTED]");
+            stderr = stderr.replace(v, "[REDACTED]");
+        }
+    }
+    let code = output.status.code().unwrap_or(-1);
+    Ok((code, stdout, stderr))
 }
 
 fn encode_header_filename(name: &str) -> String {

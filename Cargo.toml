@@ -1,8 +1,8 @@
 [package]
 name = "chute"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
-description = "Cross-device shared clipboard and file drop daemon, CLI, Web UI, and stdio MCP server"
+description = "Cross-device Drop, Sync, Crate, Shared Spaces, Zero-Knowledge Vault, CLI, Web UI, and stdio MCP server"
 license = "Apache-2.0"
 
 [dependencies]
@@ -12,10 +12,15 @@ axum = { version = "0.8", features = ["multipart"] }
 base64 = "0.22"
 bytes = "1"
 clap = { version = "4", features = ["derive", "env"] }
+data-encoding = "2"
 futures-util = "0.3"
 hex = "0.4"
+hkdf = "0.12"
+hmac = "0.12"
 mime_guess = "2"
 notify = "8"
+p256 = { version = "0.13", features = ["ecdh", "pkcs8", "jwk"] }
+pbkdf2 = { version = "0.12", features = ["simple"] }
 percent-encoding = "2"
 rand = "0.8"
 reqwest = { version = "0.12", default-features = false, features = ["json", "multipart", "stream", "rustls-tls"] }

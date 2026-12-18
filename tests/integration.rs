@@ -620,6 +620,9 @@ async fn mcp_stdio_initialize_list_and_all_three_tools() {
             "drive_put",
             "drive_move",
             "drive_share",
+            "spaces_list",
+            "vault_list_refs",
+            "vault_run_with_secrets",
         ]
     );
     assert_eq!(tools[0]["annotations"]["readOnlyHint"], json!(true));
@@ -1344,4 +1347,239 @@ async fn mcp_drive_tools_and_embeddable_event_hooks() {
         .unwrap();
     assert!(matches!(ev, chute::SseMessage::DriveChanged { .. }));
     handle.abort();
+}
+
+#[tokio::test]
+async fn multi_user_isolation_shared_spaces_roles_and_sync_modes() {
+    use chute::drive::Space;
+
+    let srv = spawn_server(2 * 1024 * 1024, None).await;
+    let admin = ChuteClient::new(srv.base_url.clone(), srv.token.clone(), "water".into()).unwrap();
+
+    // Admin adds wife account ("gab") and mints her a personal token.
+    let gab_user = admin
+        .create_user("gab", Some("Gab"), Some("gab@example.com"), None)
+        .await
+        .unwrap();
+    let (_tok_rec, gab_token) = srv
+        .store
+        .create_user_token(gab_user.id, "gabs-iphone", None)
+        .unwrap();
+    let gab = ChuteClient::new(srv.base_url.clone(), gab_token, "gabs-iphone".into()).unwrap();
+
+    // 1. Drop isolation: Admin's clipboard NEVER shows up in Gab's Drop, and vice versa!
+    admin
+        .push_text("dylan private clipboard", None)
+        .await
+        .unwrap();
+    gab.push_text("gab private clipboard", None).await.unwrap();
+    let admin_items = admin.list_items(Some(10), None, None).await.unwrap();
+    let gab_items = gab.list_items(Some(10), None, None).await.unwrap();
+    assert_eq!(admin_items.len(), 1);
+    assert_eq!(admin_items[0].preview, "dylan private clipboard");
+    assert_eq!(gab_items.len(), 1);
+    assert_eq!(gab_items[0].preview, "gab private clipboard");
+
+    // 2. Personal Sync / Crate isolation.
+    admin
+        .drive_put_bytes(Space::Sync, "secret.txt", b"dylan only")
+        .await
+        .unwrap();
+    assert!(
+        gab.drive_list(Space::Sync, None, true, None)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    // 3. Shared Space with viewer vs editor roles AND independent per-member sync_mode!
+    let fam = admin.create_space("Family", Some("sync")).await.unwrap();
+    assert_eq!(fam.id, "shared-family");
+    // Before invite, Gab cannot read or write shared-family!
+    assert!(
+        gab.drive_list(Space::parse(&fam.id).unwrap(), None, true, None)
+            .await
+            .is_err()
+    );
+
+    // Invite Gab as viewer -> can read, CANNOT write!
+    admin
+        .add_space_member(&fam.id, "gab", "viewer")
+        .await
+        .unwrap();
+    let fam_space = Space::parse(&fam.id).unwrap();
+    admin
+        .drive_put_bytes(fam_space.clone(), "trips/iceland.txt", b"june itinerary")
+        .await
+        .unwrap();
+    assert_eq!(
+        gab.drive_download_bytes(fam_space.clone(), "trips/iceland.txt")
+            .await
+            .unwrap(),
+        b"june itinerary"
+    );
+    assert!(
+        gab.drive_put_bytes(fam_space.clone(), "trips/edit.txt", b"blocked")
+            .await
+            .is_err(),
+        "viewer must not be allowed to write to shared space"
+    );
+
+    // Upgrade Gab to editor -> can write, and can keep her own mode as 'crate' while Dylan has 'sync'!
+    admin
+        .add_space_member(&fam.id, "gab", "editor")
+        .await
+        .unwrap();
+    gab.drive_put_bytes(fam_space.clone(), "trips/hotels.txt", b"booked")
+        .await
+        .unwrap();
+    assert_eq!(
+        admin
+            .drive_download_bytes(fam_space, "trips/hotels.txt")
+            .await
+            .unwrap(),
+        b"booked"
+    );
+    let gab_spaces = gab.list_spaces().await.unwrap();
+    assert_eq!(gab_spaces[0].my_sync_mode, "crate");
+    gab.set_space_mode(&fam.id, "sync").await.unwrap();
+    assert_eq!(gab.list_spaces().await.unwrap()[0].my_sync_mode, "sync");
+}
+
+#[tokio::test]
+async fn vault_e2ee_jit_approval_and_zero_exposure_secret_injection() {
+    use chute::client::run_with_injected_secrets;
+    use chute::vault::{ecdh_seal_to_public_key, generate_p256_keypair};
+
+    let srv = spawn_server(2 * 1024 * 1024, None).await;
+    let client = ChuteClient::new(srv.base_url.clone(), srv.token.clone(), "water".into()).unwrap();
+    let http = reqwest::Client::new();
+    let auth = format!("Bearer {}", srv.token);
+
+    // Set up a Vault & store an API key item opted into `inject_only` (zero plaintext stored on server!).
+    let (pub_spki, _priv) = generate_p256_keypair().unwrap();
+    let wrapped = ecdh_seal_to_public_key(&pub_spki, &[7u8; 32]).unwrap();
+    let v_resp: Value = http
+        .post(format!("{}/api/vault/vaults", srv.base_url))
+        .header(AUTHORIZATION, &auth)
+        .json(&json!({
+            "name": "Engineering",
+            "kind": "personal",
+            "wrapped_key": serde_json::to_string(&wrapped).unwrap()
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let vault_id = v_resp["id"].as_str().unwrap().to_owned();
+
+    let item_resp: Value = http
+        .post(format!(
+            "{}/api/vault/vaults/{vault_id}/items",
+            srv.base_url
+        ))
+        .header(AUTHORIZATION, &auth)
+        .json(&json!({
+            "kind": "api_key",
+            "agent_policy": "inject_only",
+            "agent_label": "Stripe Prod",
+            "agent_env_keys": ["STRIPE_API_KEY"],
+            "ciphertext": "b3BhcXVlX2NpcGhlcnRleHQ=",
+            "nonce": "MTIzNDU2Nzg5MDEy"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let item_id = item_resp["id"].as_str().unwrap().to_owned();
+
+    // Agent discovers ONLY metadata ref (zero secret value).
+    let refs = client.vault_agent_refs().await.unwrap();
+    assert_eq!(refs.len(), 1);
+    assert_eq!(refs[0].reference, "chute://Engineering/Stripe Prod");
+
+    // Simulate an unlocked user device approving the pending JIT request with client-sealed ECDH!
+    let base_url_bg = srv.base_url.clone();
+    let auth_bg = auth.clone();
+    let approver = tokio::spawn(async move {
+        let h = reqwest::Client::new();
+        for _ in 0..30 {
+            tokio::time::sleep(Duration::from_millis(80)).await;
+            let pend: Value = h
+                .get(format!("{base_url_bg}/api/vault/approvals/pending"))
+                .header(AUTHORIZATION, &auth_bg)
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            if let Some(arr) = pend["approvals"].as_array()
+                && let Some(first) = arr.first()
+            {
+                let apr_id = first["id"].as_str().unwrap();
+                let epk = first["ephemeral_pubkey_spki"].as_str().unwrap();
+                let sealed = ecdh_seal_to_public_key(
+                    epk,
+                    br#"{"STRIPE_API_KEY":"sk_live_super_secret_987654"}"#,
+                )
+                .unwrap();
+                let r = h
+                    .post(format!(
+                        "{base_url_bg}/api/vault/approvals/{apr_id}/resolve"
+                    ))
+                    .header(AUTHORIZATION, &auth_bg)
+                    .json(&json!({ "approve": true, "sealed_response": sealed }))
+                    .send()
+                    .await
+                    .unwrap();
+                assert_eq!(r.status(), StatusCode::OK);
+                return;
+            }
+        }
+        panic!("approver never saw pending approval");
+    });
+
+    // Agent requests JIT approval, waits, gets decrypted secret in-memory only, injects into subprocess,
+    // and verifies output redaction so the secret NEVER leaks back into agent stdout!
+    let secrets = client
+        .vault_request_approval_and_wait(
+            &item_id,
+            &["STRIPE_API_KEY".into()],
+            "Verify Stripe webhook",
+            "inject_only",
+            "bridge-mcp",
+            10,
+        )
+        .await
+        .unwrap();
+    approver.await.unwrap();
+    assert_eq!(
+        secrets.get("STRIPE_API_KEY").map(String::as_str),
+        Some("sk_live_super_secret_987654")
+    );
+
+    let (code, stdout, _stderr) = run_with_injected_secrets(
+        "sh",
+        &[
+            "-c".into(),
+            "printf 'len=%d val=%s' \"${#STRIPE_API_KEY}\" \"$STRIPE_API_KEY\"".into(),
+        ],
+        &secrets,
+    )
+    .await
+    .unwrap();
+    assert_eq!(code, 0);
+    assert!(
+        stdout.contains("len=27"),
+        "secret must be injected into env: {stdout}"
+    );
+    assert!(
+        stdout.contains("val=[REDACTED]") && !stdout.contains("sk_live_super_secret_987654"),
+        "secret value MUST be redacted from stdout: {stdout}"
+    );
 }

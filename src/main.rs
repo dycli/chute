@@ -1,13 +1,14 @@
 use anyhow::{Context, Result, bail};
-use chute::client::{ChuteClient, DriveCommitResult};
+use chute::client::{ChuteClient, DriveCommitResult, run_with_injected_secrets};
 use chute::clipboard::Clipboard;
 use chute::clipboard::wayland::WaylandClipboard;
 use chute::config::Config;
 use chute::drive::Space;
 use chute::store::{
-    default_filename_for_mime, format_bytes, format_list_line, unique_download_path,
+    default_filename_for_mime, format_bytes, format_list_line, unique_download_path, unix_now,
 };
 use chute::sync::{SyncStateDb, reconcile_once, run_sync_daemon};
+use chute::vault::{compute_totp, generate_password};
 use clap::{Parser, Subcommand};
 use std::io::{Read, Write};
 use std::path::PathBuf;
@@ -179,8 +180,114 @@ enum Command {
         #[arg(long)]
         label: Option<String>,
     },
+    /// Manage household user accounts & Tailscale SSO logins
+    User {
+        #[command(subcommand)]
+        action: UserCmd,
+    },
+    /// Manage personal API tokens for CLI / Android / mobile devices
+    Token {
+        #[command(subcommand)]
+        action: TokenCmd,
+    },
+    /// Manage shared folders (spaces) and per-member Sync/Crate mode
+    Space {
+        #[command(subcommand)]
+        action: SpaceCmd,
+    },
+    /// Zero-knowledge Vault utilities, JIT agent secret injection, TOTP, and generator
+    Vault {
+        #[command(subcommand)]
+        action: VaultCmd,
+    },
     /// Run the stdio MCP server (newline-delimited JSON-RPC 2.0)
     Mcp,
+}
+
+#[derive(Subcommand, Debug)]
+enum UserCmd {
+    /// List accounts
+    List,
+    /// Add an account (binds Tailscale login for zero-password browser SSO)
+    Add {
+        handle: String,
+        #[arg(long)]
+        name: Option<String>,
+        #[arg(long)]
+        tailscale: Option<String>,
+        #[arg(long)]
+        role: Option<String>,
+    },
+    /// Remove a member account by id
+    Rm { id: i64 },
+}
+
+#[derive(Subcommand, Debug)]
+enum TokenCmd {
+    /// List active tokens for your account
+    List,
+    /// Create a new personal API token
+    Create {
+        #[arg(default_value = "device")]
+        label: String,
+    },
+    /// Revoke a token by id
+    Revoke { id: i64 },
+}
+
+#[derive(Subcommand, Debug)]
+enum SpaceCmd {
+    /// List shared folders you belong to
+    List,
+    /// Create a new shared folder
+    Create {
+        name: String,
+        /// Your personal mode: `crate` (on-demand) or `sync` (auto-sync)
+        #[arg(long, default_value = "crate")]
+        mode: String,
+    },
+    /// Invite a user to a shared folder
+    Share {
+        space_id: String,
+        handle: String,
+        #[arg(long, default_value = "editor")]
+        role: String,
+    },
+    /// Switch your personal mode on a shared folder (`sync` or `crate`)
+    Mode { space_id: String, mode: String },
+}
+
+#[derive(Subcommand, Debug)]
+enum VaultCmd {
+    /// List agent-eligible secret references (metadata only, never plaintext)
+    Refs,
+    /// Request JIT multi-device approval and run a command with injected env secrets (redacted output)
+    Run {
+        /// Vault item_id from `chute vault refs`
+        #[arg(long)]
+        item: String,
+        /// Reason shown in your multi-device approval banner
+        #[arg(long)]
+        reason: String,
+        /// Optional fields to request
+        #[arg(long)]
+        field: Vec<String>,
+        /// Timeout in seconds waiting for approval
+        #[arg(long, default_value_t = 90)]
+        timeout: u64,
+        /// Command and arguments to run (after `--`)
+        #[arg(required = true, trailing_var_arg = true)]
+        cmd: Vec<String>,
+    },
+    /// Generate a strong random password
+    Gen {
+        #[arg(short, long, default_value_t = 24)]
+        length: usize,
+        #[arg(long)]
+        no_symbols: bool,
+    },
+    /// Compute the current 6-digit RFC 6238 TOTP code for a Base32 secret
+    Totp { secret: String },
 }
 
 #[tokio::main]
@@ -467,7 +574,7 @@ async fn main() -> Result<()> {
             };
             let client = build_client(&config)?;
             let node = client
-                .drive_move(from_space, &from_path, to_space, &to_path)
+                .drive_move(from_space.clone(), &from_path, to_space, &to_path)
                 .await?;
             println!(
                 "moved {}:{} -> {}:{} (rev {})",
@@ -485,7 +592,7 @@ async fn main() -> Result<()> {
                 bail!("rm requires a path");
             }
             let client = build_client(&config)?;
-            client.drive_delete(space, &path, permanent).await?;
+            client.drive_delete(space.clone(), &path, permanent).await?;
             if permanent {
                 println!("permanently deleted {}:{}", space.as_str(), path);
             } else {
@@ -550,6 +657,162 @@ async fn main() -> Result<()> {
             println!("{}", created.url);
             Ok(())
         }
+        Command::User { action } => {
+            let client = build_client(&config)?;
+            match action {
+                UserCmd::List => {
+                    for u in client.list_users().await? {
+                        println!(
+                            "{}\t{}\t{}\t{}\t{}",
+                            u.id,
+                            u.handle,
+                            u.display_name,
+                            u.role,
+                            u.tailscale_login.as_deref().unwrap_or("-")
+                        );
+                    }
+                }
+                UserCmd::Add {
+                    handle,
+                    name,
+                    tailscale,
+                    role,
+                } => {
+                    let u = client
+                        .create_user(
+                            &handle,
+                            name.as_deref(),
+                            tailscale.as_deref(),
+                            role.as_deref(),
+                        )
+                        .await?;
+                    println!(
+                        "created user #{} {} (tailscale: {})",
+                        u.id,
+                        u.handle,
+                        u.tailscale_login.as_deref().unwrap_or("-")
+                    );
+                }
+                UserCmd::Rm { id } => {
+                    client.delete_user(id).await?;
+                    println!("deleted user #{id}");
+                }
+            }
+            Ok(())
+        }
+        Command::Token { action } => {
+            let client = build_client(&config)?;
+            match action {
+                TokenCmd::List => {
+                    for t in client.list_tokens().await? {
+                        println!("{}\t{}\t{}", t.id, t.label, t.scopes);
+                    }
+                }
+                TokenCmd::Create { label } => {
+                    let (rec, secret) = client.create_token(&label).await?;
+                    println!("id: {}\nlabel: {}\ntoken: {}", rec.id, rec.label, secret);
+                }
+                TokenCmd::Revoke { id } => {
+                    client.revoke_token(id).await?;
+                    println!("revoked token #{id}");
+                }
+            }
+            Ok(())
+        }
+        Command::Space { action } => {
+            let client = build_client(&config)?;
+            match action {
+                SpaceCmd::List => {
+                    for s in client.list_spaces().await? {
+                        println!(
+                            "{}\t{}\trole={}\tmode={}\tmembers={}",
+                            s.id,
+                            s.name,
+                            s.my_role,
+                            s.my_sync_mode,
+                            s.members.len()
+                        );
+                    }
+                }
+                SpaceCmd::Create { name, mode } => {
+                    let s = client.create_space(&name, Some(&mode)).await?;
+                    println!("created shared space {} ({})", s.id, s.name);
+                }
+                SpaceCmd::Share {
+                    space_id,
+                    handle,
+                    role,
+                } => {
+                    let s = client.add_space_member(&space_id, &handle, &role).await?;
+                    println!(
+                        "shared {} with {} as {} ({} members)",
+                        s.id,
+                        handle,
+                        role,
+                        s.members.len()
+                    );
+                }
+                SpaceCmd::Mode { space_id, mode } => {
+                    client.set_space_mode(&space_id, &mode).await?;
+                    println!("set {space_id} mode to {mode}");
+                }
+            }
+            Ok(())
+        }
+        Command::Vault { action } => match action {
+            VaultCmd::Refs => {
+                let client = build_client(&config)?;
+                for r in client.vault_agent_refs().await? {
+                    println!(
+                        "{}\t{}\t{}\tpolicy={}\tenv={:?}\t{}",
+                        r.item_id, r.kind, r.label, r.policy, r.env_keys, r.reference
+                    );
+                }
+                Ok(())
+            }
+            VaultCmd::Run {
+                item,
+                reason,
+                field,
+                timeout,
+                cmd,
+            } => {
+                let client = build_client(&config)?;
+                eprintln!("waiting for approval on your unlocked Chute device...");
+                let secrets = client
+                    .vault_request_approval_and_wait(
+                        &item,
+                        &field,
+                        &reason,
+                        "inject_only",
+                        "chute-cli",
+                        timeout,
+                    )
+                    .await?;
+                let (program, args) = cmd.split_first().context("missing command after `--`")?;
+                let (code, stdout, stderr) =
+                    run_with_injected_secrets(program, args, &secrets).await?;
+                if !stdout.is_empty() {
+                    print!("{stdout}");
+                }
+                if !stderr.is_empty() {
+                    eprint!("{stderr}");
+                }
+                if code != 0 {
+                    std::process::exit(code);
+                }
+                Ok(())
+            }
+            VaultCmd::Gen { length, no_symbols } => {
+                println!("{}", generate_password(length, !no_symbols));
+                Ok(())
+            }
+            VaultCmd::Totp { secret } => {
+                let (code, rem) = compute_totp(&secret, unix_now(), 6, 30)?;
+                println!("{code} ({rem}s remaining)");
+                Ok(())
+            }
+        },
     }
 }
 
