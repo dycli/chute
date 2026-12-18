@@ -61,5 +61,12 @@ out_latest="$S/chute.apk"
 cp "$apk" "$out_versioned"
 cp "$apk" "$out_latest"
 
+pub_dir="${CHUTE_ANDROID_PUBLISH_DIR:-/var/lib/chute-android}"
+if [ -d "$pub_dir" ] && [ -w "$pub_dir" ]; then
+    install -m 0644 "$apk" "$pub_dir/chute-$version.apk"
+    install -m 0644 "$apk" "$pub_dir/chute.apk"
+    echo "published $pub_dir/chute-$version.apk and $pub_dir/chute.apk"
+fi
+
 size=$(stat -c %s "$out_latest")
 echo "built $out_versioned and $out_latest ($size bytes)"
