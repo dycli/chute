@@ -1,4 +1,7 @@
 use crate::config::Config;
+use crate::crypto::ChunkCipher;
+use crate::drive::{CHUNK_SIZE, CommitInput, CommitOutcome, Space, normalize_drive_path};
+use crate::public_share::{build_public_router, public_routes, stream_drive_node};
 use crate::store::{
     InsertOutcome, ItemContentSource, ItemMeta, StageError, Store, default_filename_for_mime,
     sanitize_filename, unix_now,
@@ -10,15 +13,16 @@ use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{Html, IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::{delete, get, post, put};
 use axum::{Json, Router};
 use futures_util::StreamExt;
 use percent_encoding::percent_decode_str;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use std::collections::HashMap;
 use std::convert::Infallible;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use subtle::ConstantTimeEq;
 use tokio::sync::broadcast;
@@ -31,8 +35,86 @@ const WEB_HTML: &str = include_str!("web.html");
 #[derive(Debug, Clone)]
 pub enum SseMessage {
     Item(ItemMeta),
-    Deleted { id: i64 },
+    Deleted {
+        id: i64,
+    },
     Cleared,
+    DriveChanged {
+        space: String,
+        rev: i64,
+        path: String,
+    },
+    PresenceChanged,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct OnlineDevice {
+    pub device: String,
+    pub connections: usize,
+    pub last_seen: i64,
+}
+
+#[derive(Default)]
+pub struct PresenceMap {
+    inner: Mutex<HashMap<String, (usize, i64)>>,
+}
+
+impl PresenceMap {
+    pub fn connect(&self, device: &str) {
+        let name = device.trim();
+        if name.is_empty() || name == "unknown" {
+            return;
+        }
+        let mut map = self.inner.lock().expect("presence mutex poisoned");
+        let entry = map.entry(name.to_owned()).or_insert((0, unix_now()));
+        entry.0 += 1;
+        entry.1 = unix_now();
+    }
+
+    pub fn disconnect(&self, device: &str) {
+        let name = device.trim();
+        if name.is_empty() {
+            return;
+        }
+        let mut map = self.inner.lock().expect("presence mutex poisoned");
+        if let Some(entry) = map.get_mut(name) {
+            entry.0 = entry.0.saturating_sub(1);
+            entry.1 = unix_now();
+            if entry.0 == 0 {
+                map.remove(name);
+            }
+        }
+    }
+
+    pub fn list(&self) -> Vec<OnlineDevice> {
+        let map = self.inner.lock().expect("presence mutex poisoned");
+        let mut out: Vec<OnlineDevice> = map
+            .iter()
+            .filter(|(_, (cnt, _))| *cnt > 0)
+            .map(|(device, (cnt, ts))| OnlineDevice {
+                device: device.clone(),
+                connections: *cnt,
+                last_seen: *ts,
+            })
+            .collect();
+        out.sort_by(|a, b| a.device.cmp(&b.device));
+        out
+    }
+}
+
+struct PresenceGuard {
+    presence: Arc<PresenceMap>,
+    events_tx: broadcast::Sender<SseMessage>,
+    device: Option<String>,
+}
+
+impl Drop for PresenceGuard {
+    fn drop(&mut self) {
+        if let Some(dev) = &self.device {
+            self.presence.disconnect(dev);
+            let _ = self.events_tx.send(SseMessage::PresenceChanged);
+        }
+    }
 }
 
 pub struct AppState {
@@ -40,7 +122,9 @@ pub struct AppState {
     pub token: String,
     pub max_bytes: u64,
     pub apk_path: Option<PathBuf>,
+    pub public_url: Option<String>,
     pub events_tx: broadcast::Sender<SseMessage>,
+    pub presence: Arc<PresenceMap>,
 }
 
 impl AppState {
@@ -50,14 +134,31 @@ impl AppState {
         max_bytes: u64,
         apk_path: Option<PathBuf>,
     ) -> Arc<Self> {
-        let (events_tx, _) = broadcast::channel(256);
+        Self::new_with_public_url(store, token, max_bytes, apk_path, None)
+    }
+
+    pub fn new_with_public_url(
+        store: Arc<Store>,
+        token: String,
+        max_bytes: u64,
+        apk_path: Option<PathBuf>,
+        public_url: Option<String>,
+    ) -> Arc<Self> {
+        let (events_tx, _) = broadcast::channel(512);
         Arc::new(Self {
             store,
             token,
             max_bytes,
             apk_path,
+            public_url,
             events_tx,
+            presence: Arc::new(PresenceMap::default()),
         })
+    }
+
+    /// Subscribe to real-time in-process Drop, Sync, Crate, and Presence events.
+    pub fn subscribe_events(&self) -> broadcast::Receiver<SseMessage> {
+        self.events_tx.subscribe()
     }
 }
 
@@ -78,8 +179,89 @@ struct JsonItemInput {
     text: String,
     kind: Option<String>,
     source_device: Option<String>,
+    target_device: Option<String>,
     filename: Option<String>,
     mime: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct SseQuery {
+    device: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct MissingChunksReq {
+    hashes: Vec<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct DriveListQuery {
+    prefix: Option<String>,
+    recursive: Option<bool>,
+    include_deleted: Option<bool>,
+    q: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ChangesQuery {
+    since_rev: Option<i64>,
+}
+
+#[derive(Debug, Deserialize)]
+struct DrivePathQuery {
+    path: String,
+    permanent: Option<bool>,
+    inline: Option<bool>,
+    device: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct MkdirReq {
+    path: String,
+    device: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct MoveReq {
+    from_space: String,
+    from_path: String,
+    to_space: String,
+    to_path: String,
+    device: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RestoreReq {
+    path: String,
+    device: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct PromoteReq {
+    space: String,
+    path: Option<String>,
+    device: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct CreateShareReq {
+    space: String,
+    path: String,
+    snapshot: Option<bool>,
+    password: Option<String>,
+    expires_in_secs: Option<i64>,
+    max_downloads: Option<i64>,
+    label: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct CreateUploadReq {
+    space: String,
+    target_dir: Option<String>,
+    password: Option<String>,
+    expires_in_secs: Option<i64>,
+    max_bytes: Option<u64>,
+    label: Option<String>,
 }
 
 struct ApiError {
@@ -123,6 +305,9 @@ impl IntoResponse for ApiError {
 
 pub fn build_router(state: Arc<AppState>) -> Router {
     let api = Router::new()
+        .route("/info", get(server_info))
+        .route("/devices", get(list_devices))
+        // Stream (Clipboard + AirDrop)
         .route("/items", get(list_items).delete(clear_items))
         .route(
             "/items",
@@ -130,6 +315,35 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         )
         .route("/items/{id}", get(get_item).delete(delete_item))
         .route("/items/{id}/content", get(get_item_content))
+        .route("/items/{id}/promote", post(promote_item))
+        // Content-addressed 4 MiB chunk store
+        .route("/chunks/missing", post(chunks_missing))
+        .route(
+            "/chunks/{sha256}",
+            get(get_chunk)
+                .put(put_chunk)
+                .layer(DefaultBodyLimit::max(5 * 1024 * 1024)),
+        )
+        // Unified Sync & Vault Drive API
+        .route("/drive/{space}/list", get(drive_list))
+        .route("/drive/{space}/changes", get(drive_changes))
+        .route("/drive/{space}/commit", post(drive_commit))
+        .route(
+            "/drive/{space}/file",
+            put(drive_upload_file).layer(DefaultBodyLimit::disable()),
+        )
+        .route("/drive/{space}/mkdir", post(drive_mkdir))
+        .route("/drive/{space}/node", delete(drive_delete))
+        .route("/drive/{space}/restore", post(drive_restore))
+        .route("/drive/{space}/content", get(drive_content))
+        .route("/drive/{space}/versions", get(drive_versions))
+        .route("/drive/move", post(drive_move))
+        // Outbound share links & inbound file requests
+        .route("/shares", get(list_shares).post(create_share))
+        .route("/shares/{id}", delete(revoke_share))
+        .route("/requests", get(list_requests).post(create_request))
+        .route("/requests/{id}", delete(revoke_request))
+        // Real-time SSE events + presence
         .route("/events", get(sse_events))
         .route_layer(middleware::from_fn_with_state(state.clone(), require_auth));
 
@@ -138,15 +352,28 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/", get(index_html))
         .route("/chute.apk", get(serve_apk))
         .nest("/api", api)
+        .merge(public_routes())
         .with_state(state)
 }
 
 pub async fn serve(config: &Config) -> Result<()> {
     let token = config.require_token()?.to_owned();
-    let store = Arc::new(Store::open(
+    let cipher = match config.encryption_key_file.as_deref() {
+        Some(path) => {
+            let c = ChunkCipher::load_or_create(path)?;
+            info!(
+                "chunk AES-256-GCM encryption at rest enabled ({})",
+                path.display()
+            );
+            c
+        }
+        None => ChunkCipher::disabled(),
+    };
+    let store = Arc::new(Store::open_with_cipher(
         &config.data_dir,
         config.ttl_secs,
         config.blob_ttl_secs,
+        cipher,
     )?);
 
     match store.prune_expired(unix_now()) {
@@ -154,29 +381,60 @@ pub async fn serve(config: &Config) -> Result<()> {
         Ok(_) => {}
         Err(e) => warn!("startup TTL prune failed: {e:#}"),
     }
+    if let Ok(n) = store.gc_drive_and_chunks(unix_now())
+        && n > 0
+    {
+        info!("reclaimed {n} unreferenced chunks on startup");
+    }
 
-    let state = AppState::new(
+    let state = AppState::new_with_public_url(
         store.clone(),
         token,
         config.max_bytes,
         config.apk_path.clone(),
+        config.public_url.clone(),
     );
 
     let prune_store = store.clone();
     let prune_handle = tokio::spawn(async move {
         let mut tick = tokio::time::interval(Duration::from_secs(600));
-        tick.tick().await; // skip immediate tick (already ran on startup)
+        tick.tick().await;
         loop {
             tick.tick().await;
             let s = prune_store.clone();
-            match tokio::task::spawn_blocking(move || s.prune_expired(unix_now())).await {
-                Ok(Ok(n)) if n > 0 => info!("pruned {n} expired items"),
+            match tokio::task::spawn_blocking(move || {
+                let now = unix_now();
+                let a = s.prune_expired(now)?;
+                let b = s.gc_drive_and_chunks(now)?;
+                Ok::<(usize, usize), anyhow::Error>((a, b))
+            })
+            .await
+            {
+                Ok(Ok((a, b))) if a > 0 || b > 0 => {
+                    info!("pruned {a} expired items and reclaimed {b} chunks")
+                }
                 Ok(Ok(_)) => {}
-                Ok(Err(e)) => warn!("periodic TTL prune failed: {e:#}"),
-                Err(e) => warn!("periodic TTL prune task panicked: {e}"),
+                Ok(Err(e)) => warn!("periodic prune failed: {e:#}"),
+                Err(e) => warn!("periodic prune task panicked: {e}"),
             }
         }
     });
+
+    // Optional strictly isolated public-share HTTP listener (serves ONLY /s/* and /u/*)
+    let public_handle = if let Some(pub_addr) = config.public_listen.as_deref() {
+        let pub_listener = tokio::net::TcpListener::bind(pub_addr)
+            .await
+            .with_context(|| format!("binding public share listener on {pub_addr}"))?;
+        info!("chute public share door listening on {pub_addr} (/s/* and /u/* only)");
+        let pub_app = build_public_router(state.clone());
+        Some(tokio::spawn(async move {
+            let _ = axum::serve(pub_listener, pub_app)
+                .with_graceful_shutdown(shutdown_signal())
+                .await;
+        }))
+    } else {
+        None
+    };
 
     let app = build_router(state);
     let listener = tokio::net::TcpListener::bind(&config.listen)
@@ -189,6 +447,9 @@ pub async fn serve(config: &Config) -> Result<()> {
         .await
         .context("HTTP server error");
     prune_handle.abort();
+    if let Some(h) = public_handle {
+        h.abort();
+    }
     result
 }
 
@@ -245,6 +506,21 @@ async fn health() -> impl IntoResponse {
     }))
 }
 
+async fn server_info(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    let latest_rev = state.store.latest_drive_rev().unwrap_or(0);
+    Json(json!({
+        "version": env!("CARGO_PKG_VERSION"),
+        "chunk_size": CHUNK_SIZE,
+        "encryption_at_rest": state.store.cipher().is_enabled(),
+        "public_url": state.public_url,
+        "latest_rev": latest_rev,
+    }))
+}
+
+async fn list_devices(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    Json(json!({ "devices": state.presence.list() }))
+}
+
 async fn index_html() -> Html<&'static str> {
     Html(WEB_HTML)
 }
@@ -277,6 +553,10 @@ async fn serve_apk(State(state): State<Arc<AppState>>) -> std::result::Result<Re
     }
     Ok((StatusCode::OK, headers, Body::from_stream(stream)).into_response())
 }
+
+// ============================================================================
+// STREAM (CLIPBOARD + TARGETED AIRDROP)
+// ============================================================================
 
 async fn list_items(
     State(state): State<Arc<AppState>>,
@@ -356,6 +636,30 @@ async fn get_item_content(
     }
 }
 
+async fn promote_item(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<i64>,
+    Json(req): Json<PromoteReq>,
+) -> std::result::Result<Response, ApiError> {
+    let space = Space::parse(&req.space).map_err(|e| ApiError::bad_request(e.to_string()))?;
+    let store = state.store.clone();
+    let device = req.device.unwrap_or_else(|| "web".to_owned());
+    let path = req.path;
+    let node = tokio::task::spawn_blocking(move || {
+        store.promote_stream_item(id, space, path.as_deref(), &device)
+    })
+    .await
+    .map_err(ApiError::internal)?
+    .map_err(|e| ApiError::bad_request(e.to_string()))?;
+
+    let _ = state.events_tx.send(SseMessage::DriveChanged {
+        space: node.space.clone(),
+        rev: node.rev,
+        path: node.path.clone(),
+    });
+    Ok((StatusCode::CREATED, Json(node)).into_response())
+}
+
 async fn create_item(
     State(state): State<Arc<AppState>>,
     req: Request,
@@ -389,6 +693,12 @@ fn finish_create(state: &AppState, outcome: InsertOutcome) -> Response {
     (status, Json(outcome.item)).into_response()
 }
 
+fn clean_opt_device(raw: Option<&str>) -> Option<String> {
+    raw.map(str::trim)
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("all"))
+        .map(str::to_owned)
+}
+
 async fn handle_json_upload(
     state: &AppState,
     req: Request,
@@ -403,14 +713,16 @@ async fn handle_json_upload(
         .filter(|s| !s.is_empty())
         .unwrap_or("unknown")
         .to_owned();
+    let target = clean_opt_device(input.target_device.as_deref());
     state
         .store
-        .store_text(
+        .store_text_targeted(
             input.text,
             input.kind.as_deref(),
             input.mime.as_deref(),
             input.filename.as_deref(),
             device,
+            target,
         )
         .await
         .map_err(|e| ApiError::bad_request(e.to_string()))
@@ -425,6 +737,7 @@ async fn handle_multipart_upload(
         .map_err(|e| ApiError::bad_request(format!("invalid multipart request: {e}")))?;
 
     let mut source_device: Option<String> = None;
+    let mut target_device: Option<String> = None;
     let mut explicit_kind: Option<String> = None;
     let mut explicit_filename: Option<String> = None;
     let mut text_field: Option<String> = None;
@@ -445,6 +758,13 @@ async fn handle_multipart_upload(
                 if !v.trim().is_empty() {
                     source_device = Some(v.trim().to_owned());
                 }
+            }
+            "target_device" => {
+                let v = field
+                    .text()
+                    .await
+                    .map_err(|e| ApiError::bad_request(format!("invalid target_device: {e}")))?;
+                target_device = clean_opt_device(Some(&v));
             }
             "kind" => {
                 let v = field
@@ -508,7 +828,6 @@ async fn handle_multipart_upload(
                 staged_file = Some((staged, part_filename, part_mime));
             }
             _ => {
-                // Drain unknown fields safely.
                 while field
                     .chunk()
                     .await
@@ -533,7 +852,14 @@ async fn handle_multipart_upload(
         });
         let store = state.store.clone();
         return tokio::task::spawn_blocking(move || {
-            store.store_staged_blob(staged, &kind, mime, raw_filename, device)
+            store.store_staged_blob_targeted(
+                staged,
+                &kind,
+                mime,
+                raw_filename,
+                device,
+                target_device,
+            )
         })
         .await
         .map_err(ApiError::internal)?
@@ -543,12 +869,13 @@ async fn handle_multipart_upload(
     if let Some(text) = text_field {
         return state
             .store
-            .store_text(
+            .store_text_targeted(
                 text,
                 explicit_kind.as_deref(),
                 None,
                 explicit_filename.as_deref(),
                 device,
+                target_device,
             )
             .await
             .map_err(|e| ApiError::bad_request(e.to_string()));
@@ -581,6 +908,8 @@ async fn handle_raw_upload(
         .filter(|s| !s.is_empty())
         .unwrap_or("unknown")
         .to_owned();
+    let target_device =
+        clean_opt_device(headers.get("x-chute-target").and_then(|v| v.to_str().ok()));
     let explicit_kind = headers
         .get("x-chute-kind")
         .and_then(|v| v.to_str().ok())
@@ -603,12 +932,13 @@ async fn handle_raw_upload(
             .map_err(|_| ApiError::bad_request("text payload is not valid UTF-8"))?;
         return state
             .store
-            .store_text(
+            .store_text_targeted(
                 text,
                 explicit_kind.as_deref(),
                 Some(&content_type),
                 raw_filename.as_deref(),
                 device,
+                target_device,
             )
             .await
             .map_err(|e| ApiError::bad_request(e.to_string()));
@@ -643,12 +973,538 @@ async fn handle_raw_upload(
     });
     let store = state.store.clone();
     tokio::task::spawn_blocking(move || {
-        store.store_staged_blob(staged, &kind, mime, raw_filename, device)
+        store.store_staged_blob_targeted(staged, &kind, mime, raw_filename, device, target_device)
     })
     .await
     .map_err(ApiError::internal)?
     .map_err(|e| ApiError::bad_request(e.to_string()))
 }
+
+// ============================================================================
+// CONTENT-ADDRESSED 4 MiB CHUNK API
+// ============================================================================
+
+async fn chunks_missing(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<MissingChunksReq>,
+) -> std::result::Result<Json<serde_json::Value>, ApiError> {
+    let store = state.store.clone();
+    let hashes = req.hashes;
+    let missing = tokio::task::spawn_blocking(move || store.find_missing_chunks(&hashes))
+        .await
+        .map_err(ApiError::internal)?
+        .map_err(|e| ApiError::bad_request(e.to_string()))?;
+    Ok(Json(json!({ "missing": missing })))
+}
+
+async fn put_chunk(
+    State(state): State<Arc<AppState>>,
+    Path(sha256): Path<String>,
+    body: bytes::Bytes,
+) -> std::result::Result<Json<serde_json::Value>, ApiError> {
+    let store = state.store.clone();
+    let bytes = body.to_vec();
+    let stored = tokio::task::spawn_blocking(move || store.put_chunk(&sha256, &bytes))
+        .await
+        .map_err(ApiError::internal)?
+        .map_err(|e| ApiError::bad_request(e.to_string()))?;
+    Ok(Json(json!({ "sha256": stored })))
+}
+
+async fn get_chunk(
+    State(state): State<Arc<AppState>>,
+    Path(sha256): Path<String>,
+) -> std::result::Result<Response, ApiError> {
+    let store = state.store.clone();
+    let chunk = tokio::task::spawn_blocking(move || store.get_chunk(&sha256))
+        .await
+        .map_err(ApiError::internal)?
+        .map_err(|e| ApiError::bad_request(e.to_string()))?;
+    match chunk {
+        Some(bytes) => {
+            let mut hdrs = HeaderMap::new();
+            hdrs.insert(
+                header::CONTENT_TYPE,
+                HeaderValue::from_static("application/octet-stream"),
+            );
+            if let Ok(len) = HeaderValue::from_str(&bytes.len().to_string()) {
+                hdrs.insert(header::CONTENT_LENGTH, len);
+            }
+            Ok((StatusCode::OK, hdrs, Body::from(bytes)).into_response())
+        }
+        None => Err(ApiError::not_found("chunk not found")),
+    }
+}
+
+// ============================================================================
+// UNIFIED SYNC & VAULT DRIVE API
+// ============================================================================
+
+async fn drive_list(
+    State(state): State<Arc<AppState>>,
+    Path(space_raw): Path<String>,
+    Query(q): Query<DriveListQuery>,
+) -> std::result::Result<Json<serde_json::Value>, ApiError> {
+    let space = Space::parse(&space_raw).map_err(|e| ApiError::bad_request(e.to_string()))?;
+    let store = state.store.clone();
+    let prefix = q.prefix.unwrap_or_default();
+    let recursive = q.recursive.unwrap_or(false);
+    let include_deleted = q.include_deleted.unwrap_or(false);
+    let query_str = q.q;
+    let (nodes, latest_rev) = tokio::task::spawn_blocking(move || {
+        let nodes = store.list_drive_nodes(
+            space,
+            &prefix,
+            recursive,
+            include_deleted,
+            query_str.as_deref(),
+        )?;
+        let rev = store.latest_drive_rev()?;
+        Ok::<_, anyhow::Error>((nodes, rev))
+    })
+    .await
+    .map_err(ApiError::internal)?
+    .map_err(|e| ApiError::bad_request(e.to_string()))?;
+    Ok(Json(json!({
+        "space": space.as_str(),
+        "latest_rev": latest_rev,
+        "nodes": nodes,
+    })))
+}
+
+async fn drive_changes(
+    State(state): State<Arc<AppState>>,
+    Path(space_raw): Path<String>,
+    Query(q): Query<ChangesQuery>,
+) -> std::result::Result<Json<crate::drive::ChangesFeed>, ApiError> {
+    let space = Space::parse(&space_raw).map_err(|e| ApiError::bad_request(e.to_string()))?;
+    let store = state.store.clone();
+    let since = q.since_rev.unwrap_or(0);
+    let feed = tokio::task::spawn_blocking(move || store.list_drive_changes(space, since))
+        .await
+        .map_err(ApiError::internal)?
+        .map_err(ApiError::internal)?;
+    Ok(Json(feed))
+}
+
+async fn drive_commit(
+    State(state): State<Arc<AppState>>,
+    Path(space_raw): Path<String>,
+    Json(input): Json<CommitInput>,
+) -> std::result::Result<Response, ApiError> {
+    let space = Space::parse(&space_raw).map_err(|e| ApiError::bad_request(e.to_string()))?;
+    let store = state.store.clone();
+    let outcome = tokio::task::spawn_blocking(move || store.commit_drive_node(space, input))
+        .await
+        .map_err(ApiError::internal)?
+        .map_err(|e| ApiError::bad_request(e.to_string()))?;
+
+    match outcome {
+        CommitOutcome::Committed(node) => {
+            let _ = state.events_tx.send(SseMessage::DriveChanged {
+                space: node.space.clone(),
+                rev: node.rev,
+                path: node.path.clone(),
+            });
+            Ok((StatusCode::OK, Json(node)).into_response())
+        }
+        CommitOutcome::Conflict(server_node) => Ok((
+            StatusCode::CONFLICT,
+            Json(json!({ "error": "conflict", "server_node": server_node })),
+        )
+            .into_response()),
+    }
+}
+
+/// Streaming direct file upload into Sync or Vault: reads incoming stream in 4 MiB chunks,
+/// encrypts and deduplicates each chunk, and commits atomically (zero full-file RAM buffering!).
+async fn drive_upload_file(
+    State(state): State<Arc<AppState>>,
+    Path(space_raw): Path<String>,
+    Query(q): Query<DrivePathQuery>,
+    headers: HeaderMap,
+    body: Body,
+) -> std::result::Result<Response, ApiError> {
+    let space = Space::parse(&space_raw).map_err(|e| ApiError::bad_request(e.to_string()))?;
+    let norm_path =
+        normalize_drive_path(&q.path).map_err(|e| ApiError::bad_request(e.to_string()))?;
+    let device = q
+        .device
+        .or_else(|| {
+            headers
+                .get("x-chute-device")
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_owned)
+        })
+        .unwrap_or_else(|| "unknown".to_owned());
+    let mime = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .map(|m| resolve_mime(Some(m), Some(&norm_path)));
+
+    use sha2::{Digest, Sha256};
+    let mut full_hasher = Sha256::new();
+    let mut chunk_buf: Vec<u8> = Vec::with_capacity(CHUNK_SIZE);
+    let mut chunk_hashes: Vec<String> = Vec::new();
+    let mut total_size: u64 = 0;
+
+    let mut stream = body.into_data_stream();
+    while let Some(next) = stream.next().await {
+        let data = next.map_err(|e| ApiError::bad_request(format!("upload stream error: {e}")))?;
+        full_hasher.update(&data);
+        total_size += data.len() as u64;
+
+        let mut slice = &data[..];
+        while !slice.is_empty() {
+            let take = (CHUNK_SIZE - chunk_buf.len()).min(slice.len());
+            chunk_buf.extend_from_slice(&slice[..take]);
+            slice = &slice[take..];
+            if chunk_buf.len() == CHUNK_SIZE {
+                let flushed = std::mem::replace(&mut chunk_buf, Vec::with_capacity(CHUNK_SIZE));
+                let h = crate::store::sha256_hex(&flushed);
+                let store = state.store.clone();
+                let h_cl = h.clone();
+                tokio::task::spawn_blocking(move || store.put_chunk(&h_cl, &flushed))
+                    .await
+                    .map_err(ApiError::internal)?
+                    .map_err(ApiError::internal)?;
+                chunk_hashes.push(h);
+            }
+        }
+    }
+    if !chunk_buf.is_empty() {
+        let h = crate::store::sha256_hex(&chunk_buf);
+        let store = state.store.clone();
+        let h_cl = h.clone();
+        tokio::task::spawn_blocking(move || store.put_chunk(&h_cl, &chunk_buf))
+            .await
+            .map_err(ApiError::internal)?
+            .map_err(ApiError::internal)?;
+        chunk_hashes.push(h);
+    }
+
+    let file_sha = hex::encode(full_hasher.finalize());
+    let store = state.store.clone();
+    let outcome = tokio::task::spawn_blocking(move || {
+        store.commit_drive_node(
+            space,
+            CommitInput {
+                path: norm_path,
+                kind: "file".to_owned(),
+                mime,
+                size: total_size,
+                sha256: file_sha,
+                chunk_hashes,
+                expected_rev: None,
+                device,
+            },
+        )
+    })
+    .await
+    .map_err(ApiError::internal)?
+    .map_err(|e| ApiError::bad_request(e.to_string()))?;
+
+    let (CommitOutcome::Committed(node) | CommitOutcome::Conflict(node)) = outcome;
+    let _ = state.events_tx.send(SseMessage::DriveChanged {
+        space: node.space.clone(),
+        rev: node.rev,
+        path: node.path.clone(),
+    });
+    Ok((StatusCode::CREATED, Json(node)).into_response())
+}
+
+async fn drive_mkdir(
+    State(state): State<Arc<AppState>>,
+    Path(space_raw): Path<String>,
+    Json(req): Json<MkdirReq>,
+) -> std::result::Result<Response, ApiError> {
+    let space = Space::parse(&space_raw).map_err(|e| ApiError::bad_request(e.to_string()))?;
+    let store = state.store.clone();
+    let device = req.device.unwrap_or_else(|| "web".to_owned());
+    let outcome = tokio::task::spawn_blocking(move || {
+        store.commit_drive_node(
+            space,
+            CommitInput {
+                path: req.path,
+                kind: "dir".to_owned(),
+                mime: None,
+                size: 0,
+                sha256: String::new(),
+                chunk_hashes: Vec::new(),
+                expected_rev: None,
+                device,
+            },
+        )
+    })
+    .await
+    .map_err(ApiError::internal)?
+    .map_err(|e| ApiError::bad_request(e.to_string()))?;
+    let (CommitOutcome::Committed(node) | CommitOutcome::Conflict(node)) = outcome;
+    let _ = state.events_tx.send(SseMessage::DriveChanged {
+        space: node.space.clone(),
+        rev: node.rev,
+        path: node.path.clone(),
+    });
+    Ok((StatusCode::CREATED, Json(node)).into_response())
+}
+
+async fn drive_move(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<MoveReq>,
+) -> std::result::Result<Json<crate::drive::DriveNode>, ApiError> {
+    let from_space =
+        Space::parse(&req.from_space).map_err(|e| ApiError::bad_request(e.to_string()))?;
+    let to_space = Space::parse(&req.to_space).map_err(|e| ApiError::bad_request(e.to_string()))?;
+    let store = state.store.clone();
+    let device = req.device.unwrap_or_else(|| "web".to_owned());
+    let from_path = req.from_path;
+    let from_path_ev = from_path.clone();
+    let to_path = req.to_path;
+    let node = tokio::task::spawn_blocking(move || {
+        store.move_drive_node(from_space, &from_path, to_space, &to_path, &device)
+    })
+    .await
+    .map_err(ApiError::internal)?
+    .map_err(|e| ApiError::bad_request(e.to_string()))?;
+
+    let _ = state.events_tx.send(SseMessage::DriveChanged {
+        space: from_space.as_str().to_owned(),
+        rev: node.rev,
+        path: from_path_ev,
+    });
+    let _ = state.events_tx.send(SseMessage::DriveChanged {
+        space: node.space.clone(),
+        rev: node.rev,
+        path: node.path.clone(),
+    });
+    Ok(Json(node))
+}
+
+async fn drive_delete(
+    State(state): State<Arc<AppState>>,
+    Path(space_raw): Path<String>,
+    Query(q): Query<DrivePathQuery>,
+) -> std::result::Result<Json<serde_json::Value>, ApiError> {
+    let space = Space::parse(&space_raw).map_err(|e| ApiError::bad_request(e.to_string()))?;
+    let store = state.store.clone();
+    let path = q.path.clone();
+    let device = q.device.unwrap_or_else(|| "web".to_owned());
+    let permanent = q.permanent.unwrap_or(false);
+    let (count, rev) = tokio::task::spawn_blocking(move || {
+        let count = store.delete_drive_node(space, &path, &device, permanent)?;
+        let rev = store.latest_drive_rev()?;
+        Ok::<_, anyhow::Error>((count, rev))
+    })
+    .await
+    .map_err(ApiError::internal)?
+    .map_err(|e| ApiError::bad_request(e.to_string()))?;
+
+    if count > 0 {
+        let _ = state.events_tx.send(SseMessage::DriveChanged {
+            space: space.as_str().to_owned(),
+            rev,
+            path: q.path,
+        });
+    }
+    Ok(Json(json!({ "deleted": count, "rev": rev })))
+}
+
+async fn drive_restore(
+    State(state): State<Arc<AppState>>,
+    Path(space_raw): Path<String>,
+    Json(req): Json<RestoreReq>,
+) -> std::result::Result<Json<serde_json::Value>, ApiError> {
+    let space = Space::parse(&space_raw).map_err(|e| ApiError::bad_request(e.to_string()))?;
+    let store = state.store.clone();
+    let path = req.path.clone();
+    let device = req.device.unwrap_or_else(|| "web".to_owned());
+    let (restored, rev) = tokio::task::spawn_blocking(move || {
+        let ok = store.restore_drive_node(space, &path, &device)?;
+        let rev = store.latest_drive_rev()?;
+        Ok::<_, anyhow::Error>((ok, rev))
+    })
+    .await
+    .map_err(ApiError::internal)?
+    .map_err(|e| ApiError::bad_request(e.to_string()))?;
+    if restored {
+        let _ = state.events_tx.send(SseMessage::DriveChanged {
+            space: space.as_str().to_owned(),
+            rev,
+            path: req.path,
+        });
+    }
+    Ok(Json(json!({ "restored": restored, "rev": rev })))
+}
+
+async fn drive_content(
+    State(state): State<Arc<AppState>>,
+    Path(space_raw): Path<String>,
+    Query(q): Query<DrivePathQuery>,
+    headers: HeaderMap,
+) -> std::result::Result<Response, ApiError> {
+    let space = Space::parse(&space_raw).map_err(|e| ApiError::bad_request(e.to_string()))?;
+    let store = state.store.clone();
+    let path = q.path;
+    let node = tokio::task::spawn_blocking(move || store.get_drive_node(space, &path, false))
+        .await
+        .map_err(ApiError::internal)?
+        .map_err(|e| ApiError::bad_request(e.to_string()))?;
+    let Some(node) = node else {
+        return Err(ApiError::not_found("file not found"));
+    };
+    if node.kind != "file" {
+        return Err(ApiError::bad_request(
+            "cannot download a directory directly",
+        ));
+    }
+    Ok(stream_drive_node(state, node, q.inline.unwrap_or(false), &headers).await)
+}
+
+async fn drive_versions(
+    State(state): State<Arc<AppState>>,
+    Path(space_raw): Path<String>,
+    Query(q): Query<DrivePathQuery>,
+) -> std::result::Result<Json<serde_json::Value>, ApiError> {
+    let space = Space::parse(&space_raw).map_err(|e| ApiError::bad_request(e.to_string()))?;
+    let store = state.store.clone();
+    let versions = tokio::task::spawn_blocking(move || store.list_drive_versions(space, &q.path))
+        .await
+        .map_err(ApiError::internal)?
+        .map_err(|e| ApiError::bad_request(e.to_string()))?;
+    Ok(Json(json!({ "versions": versions })))
+}
+
+// ============================================================================
+// SHARES & FILE REQUEST MANAGEMENT API
+// ============================================================================
+
+async fn list_shares(
+    State(state): State<Arc<AppState>>,
+) -> std::result::Result<Json<serde_json::Value>, ApiError> {
+    let store = state.store.clone();
+    let shares = tokio::task::spawn_blocking(move || store.list_shares())
+        .await
+        .map_err(ApiError::internal)?
+        .map_err(ApiError::internal)?;
+    Ok(Json(
+        json!({ "shares": shares, "public_url": state.public_url }),
+    ))
+}
+
+async fn create_share(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<CreateShareReq>,
+) -> std::result::Result<Response, ApiError> {
+    let space = Space::parse(&req.space).map_err(|e| ApiError::bad_request(e.to_string()))?;
+    let store = state.store.clone();
+    let share = tokio::task::spawn_blocking(move || {
+        store.create_share(
+            space,
+            &req.path,
+            req.snapshot.unwrap_or(false),
+            req.password.as_deref(),
+            req.expires_in_secs,
+            req.max_downloads,
+            req.label.as_deref(),
+        )
+    })
+    .await
+    .map_err(ApiError::internal)?
+    .map_err(|e| ApiError::bad_request(e.to_string()))?;
+
+    let url = state
+        .public_url
+        .as_deref()
+        .map(|b| format!("{b}/s/{}", share.token))
+        .unwrap_or_else(|| format!("/s/{}", share.token));
+    Ok((
+        StatusCode::CREATED,
+        Json(json!({ "share": share, "url": url })),
+    )
+        .into_response())
+}
+
+async fn revoke_share(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<i64>,
+) -> std::result::Result<StatusCode, ApiError> {
+    let store = state.store.clone();
+    let ok = tokio::task::spawn_blocking(move || store.revoke_share(id))
+        .await
+        .map_err(ApiError::internal)?
+        .map_err(ApiError::internal)?;
+    if ok {
+        Ok(StatusCode::NO_CONTENT)
+    } else {
+        Err(ApiError::not_found("share not found"))
+    }
+}
+
+async fn list_requests(
+    State(state): State<Arc<AppState>>,
+) -> std::result::Result<Json<serde_json::Value>, ApiError> {
+    let store = state.store.clone();
+    let requests = tokio::task::spawn_blocking(move || store.list_upload_requests())
+        .await
+        .map_err(ApiError::internal)?
+        .map_err(ApiError::internal)?;
+    Ok(Json(
+        json!({ "requests": requests, "public_url": state.public_url }),
+    ))
+}
+
+async fn create_request(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<CreateUploadReq>,
+) -> std::result::Result<Response, ApiError> {
+    let space = Space::parse(&req.space).map_err(|e| ApiError::bad_request(e.to_string()))?;
+    let store = state.store.clone();
+    let target_dir = req.target_dir.unwrap_or_default();
+    let record = tokio::task::spawn_blocking(move || {
+        store.create_upload_request(
+            space,
+            &target_dir,
+            req.password.as_deref(),
+            req.expires_in_secs,
+            req.max_bytes,
+            req.label.as_deref(),
+        )
+    })
+    .await
+    .map_err(ApiError::internal)?
+    .map_err(|e| ApiError::bad_request(e.to_string()))?;
+
+    let url = state
+        .public_url
+        .as_deref()
+        .map(|b| format!("{b}/u/{}", record.token))
+        .unwrap_or_else(|| format!("/u/{}", record.token));
+    Ok((
+        StatusCode::CREATED,
+        Json(json!({ "request": record, "url": url })),
+    )
+        .into_response())
+}
+
+async fn revoke_request(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<i64>,
+) -> std::result::Result<StatusCode, ApiError> {
+    let store = state.store.clone();
+    let ok = tokio::task::spawn_blocking(move || store.revoke_upload_request(id))
+        .await
+        .map_err(ApiError::internal)?
+        .map_err(ApiError::internal)?;
+    if ok {
+        Ok(StatusCode::NO_CONTENT)
+    } else {
+        Err(ApiError::not_found("upload request not found"))
+    }
+}
+
+// ============================================================================
+// HELPERS & SSE STREAM
+// ============================================================================
 
 async fn read_body_limited(body: Body, max_bytes: u64) -> std::result::Result<Vec<u8>, ApiError> {
     let mut out = Vec::new();
@@ -721,27 +1577,62 @@ async fn clear_items(
     Ok(StatusCode::NO_CONTENT)
 }
 
-async fn sse_events(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+async fn sse_events(
+    State(state): State<Arc<AppState>>,
+    Query(q): Query<SseQuery>,
+    headers: HeaderMap,
+) -> impl IntoResponse {
+    let dev = q
+        .device
+        .or_else(|| {
+            headers
+                .get("x-chute-device")
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_owned)
+        })
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty());
+
+    if let Some(d) = &dev {
+        state.presence.connect(d);
+        let _ = state.events_tx.send(SseMessage::PresenceChanged);
+    }
+
+    let guard = Arc::new(PresenceGuard {
+        presence: state.presence.clone(),
+        events_tx: state.events_tx.clone(),
+        device: dev,
+    });
+
     let rx = state.events_tx.subscribe();
-    let stream = BroadcastStream::new(rx).filter_map(|msg| async move {
-        match msg {
-            Ok(SseMessage::Item(item)) => {
-                let data = serde_json::to_string(&item).ok()?;
-                Some(Ok::<Event, Infallible>(
-                    Event::default().event("item").data(data),
-                ))
+    let stream = BroadcastStream::new(rx).filter_map(move |msg| {
+        let _keep_alive_guard = guard.clone();
+        async move {
+            match msg {
+                Ok(SseMessage::Item(item)) => {
+                    let data = serde_json::to_string(&item).ok()?;
+                    Some(Ok::<Event, Infallible>(
+                        Event::default().event("item").data(data),
+                    ))
+                }
+                Ok(SseMessage::Deleted { id }) => Some(Ok(Event::default()
+                    .event("deleted")
+                    .data(json!({ "id": id }).to_string()))),
+                Ok(SseMessage::Cleared) => Some(Ok(Event::default().event("cleared").data("{}"))),
+                Ok(SseMessage::DriveChanged { space, rev, path }) => Some(Ok(Event::default()
+                    .event("drive")
+                    .data(json!({ "space": space, "rev": rev, "path": path }).to_string()))),
+                Ok(SseMessage::PresenceChanged) => {
+                    Some(Ok(Event::default().event("presence").data("{}")))
+                }
+                Err(_) => None,
             }
-            Ok(SseMessage::Deleted { id }) => Some(Ok(Event::default()
-                .event("deleted")
-                .data(json!({ "id": id }).to_string()))),
-            Ok(SseMessage::Cleared) => Some(Ok(Event::default().event("cleared").data("{}"))),
-            Err(_) => None,
         }
     });
 
     let sse = Sse::new(stream).keep_alive(
         KeepAlive::new()
-            .interval(Duration::from_secs(25))
+            .interval(Duration::from_secs(45))
             .text("keepalive"),
     );
 

@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 
 pub const DEFAULT_URL: &str = "http://127.0.0.1:8986";
 pub const DEFAULT_LISTEN: &str = "127.0.0.1:8986";
-pub const DEFAULT_MAX_BYTES: u64 = 268_435_456; // 256 MiB
+pub const DEFAULT_MAX_BYTES: u64 = 268_435_456; // 256 MiB (single-shot stream items; chunked Drive is unbounded)
 pub const DEFAULT_TTL_SECS: i64 = 2_592_000; // 30 days
 pub const DEFAULT_BLOB_TTL_SECS: i64 = 1_209_600; // 14 days
 
@@ -15,8 +15,12 @@ pub struct Config {
     pub token: Option<String>,
     pub device: String,
     pub downloads_dir: PathBuf,
+    pub sync_dir: Option<PathBuf>,
     pub data_dir: PathBuf,
     pub listen: String,
+    pub public_listen: Option<String>,
+    pub public_url: Option<String>,
+    pub encryption_key_file: Option<PathBuf>,
     pub max_bytes: u64,
     pub ttl_secs: i64,
     pub blob_ttl_secs: i64,
@@ -30,8 +34,12 @@ struct FileConfig {
     token_file: Option<String>,
     device: Option<String>,
     downloads_dir: Option<String>,
+    sync_dir: Option<String>,
     data_dir: Option<String>,
     listen: Option<String>,
+    public_listen: Option<String>,
+    public_url: Option<String>,
+    encryption_key_file: Option<String>,
     max_bytes: Option<u64>,
     ttl_secs: Option<i64>,
     blob_ttl_secs: Option<i64>,
@@ -79,6 +87,10 @@ impl Config {
                     .unwrap_or_else(|| PathBuf::from("Downloads"))
             });
 
+        let sync_dir = non_empty(env.get("CHUTE_SYNC_DIR"))
+            .or_else(|| non_empty(file_cfg.sync_dir.as_ref()))
+            .map(|p| expand_tilde(&p, home.as_deref()));
+
         let data_dir = non_empty(env.get("CHUTE_DATA_DIR"))
             .or_else(|| non_empty(file_cfg.data_dir.as_ref()))
             .map(|p| expand_tilde(&p, home.as_deref()))
@@ -87,6 +99,17 @@ impl Config {
         let listen = non_empty(env.get("CHUTE_LISTEN"))
             .or_else(|| non_empty(file_cfg.listen.as_ref()))
             .unwrap_or_else(|| DEFAULT_LISTEN.to_owned());
+
+        let public_listen = non_empty(env.get("CHUTE_PUBLIC_LISTEN"))
+            .or_else(|| non_empty(file_cfg.public_listen.as_ref()));
+
+        let public_url = non_empty(env.get("CHUTE_PUBLIC_URL"))
+            .or_else(|| non_empty(file_cfg.public_url.as_ref()))
+            .map(|s| s.trim_end_matches('/').to_owned());
+
+        let encryption_key_file = non_empty(env.get("CHUTE_ENCRYPTION_KEY_FILE"))
+            .or_else(|| non_empty(file_cfg.encryption_key_file.as_ref()))
+            .map(|p| expand_tilde(&p, home.as_deref()));
 
         let max_bytes = parse_env_u64(env, "CHUTE_MAX_BYTES")?
             .or(file_cfg.max_bytes)
@@ -109,8 +132,12 @@ impl Config {
             token,
             device,
             downloads_dir,
+            sync_dir,
             data_dir,
             listen,
+            public_listen,
+            public_url,
+            encryption_key_file,
             max_bytes,
             ttl_secs,
             blob_ttl_secs,

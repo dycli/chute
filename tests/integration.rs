@@ -610,7 +610,17 @@ async fn mcp_stdio_initialize_list_and_all_three_tools() {
     let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
     assert_eq!(
         names,
-        vec!["clipboard_list", "clipboard_read", "clipboard_push"]
+        vec![
+            "clipboard_list",
+            "clipboard_read",
+            "clipboard_push",
+            "devices_list",
+            "drive_list",
+            "drive_read",
+            "drive_put",
+            "drive_move",
+            "drive_share",
+        ]
     );
     assert_eq!(tools[0]["annotations"]["readOnlyHint"], json!(true));
     assert_eq!(tools[1]["annotations"]["readOnlyHint"], json!(true));
@@ -786,4 +796,552 @@ async fn cli_binary_send_list_get_delete_and_mcp_process() {
         .unwrap();
     assert!(list_empty.status.success());
     assert!(list_empty.stdout.is_empty());
+}
+
+async fn spawn_encrypted_server_with_public()
+-> (TestServer, SocketAddr, tokio::task::JoinHandle<()>) {
+    let tmp = TempDir::new().unwrap();
+    let key_path = tmp.path().join("chunk.key");
+    let cipher = chute::crypto::ChunkCipher::load_or_create(&key_path).unwrap();
+    assert!(cipher.is_enabled());
+    let store = Arc::new(Store::open_with_cipher(tmp.path(), 3600, 3600, cipher).unwrap());
+    let token = "test-secret-token-enc".to_owned();
+
+    let pub_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let pub_addr = pub_listener.local_addr().unwrap();
+    let pub_url = format!("http://{pub_addr}");
+
+    let state = AppState::new_with_public_url(
+        store.clone(),
+        token.clone(),
+        8 * 1024 * 1024,
+        None,
+        Some(pub_url),
+    );
+    let app = build_router(state.clone());
+    let pub_app = chute::public_share::build_public_router(state);
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let handle = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    let pub_handle = tokio::spawn(async move {
+        let _ = axum::serve(pub_listener, pub_app).await;
+    });
+    (
+        TestServer {
+            _tmp: tmp,
+            addr,
+            base_url: format!("http://{addr}"),
+            token,
+            store,
+            handle,
+        },
+        pub_addr,
+        pub_handle,
+    )
+}
+
+#[tokio::test]
+async fn encrypted_drive_chunks_delta_dedup_range_and_sync_crate_move() {
+    use chute::drive::{CHUNK_SIZE, Space};
+
+    let (srv, _pub_addr, pub_handle) = spawn_encrypted_server_with_public().await;
+    let client = ChuteClient::new(srv.base_url.clone(), srv.token.clone(), "water".into()).unwrap();
+    let http = reqwest::Client::new();
+
+    // Verify /api/info reports encryption at rest enabled.
+    let info: Value = http
+        .get(format!("{}/api/info", srv.base_url))
+        .header(AUTHORIZATION, format!("Bearer {}", srv.token))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(info["encryption_at_rest"], json!(true));
+
+    // Upload a 4.5 MiB file spanning 2 chunks into Sync.
+    let mut payload = vec![b'A'; CHUNK_SIZE];
+    payload.extend_from_slice(b"SECOND-CHUNK-SECRET-MARKER-9999");
+    let node = client
+        .drive_put_bytes(Space::Sync, "docs/big.bin", &payload)
+        .await
+        .unwrap();
+    assert_eq!(node.chunk_hashes.len(), 2);
+    assert_eq!(node.size, payload.len() as u64);
+
+    // Inspect raw chunk files on disk: must start with CHUTE1 ciphertext and NEVER leak plaintext!
+    let c2_hash = &node.chunk_hashes[1];
+    let c2_disk = std::fs::read(srv.store.chunks_dir().join(&c2_hash[..2]).join(c2_hash)).unwrap();
+    assert!(c2_disk.starts_with(b"CHUTE1"));
+    assert!(
+        !c2_disk
+            .windows(b"SECOND-CHUNK-SECRET-MARKER-9999".len())
+            .any(|w| w == b"SECOND-CHUNK-SECRET-MARKER-9999"),
+        "chunk file on disk must be encrypted ciphertext"
+    );
+
+    // Delta dedup: first chunk already exists, only modified second chunk is reported missing.
+    let mut modified_c2 = b"NEW-SECOND-CHUNK".to_vec();
+    let new_c2_hash = sha256_hex(&modified_c2);
+    let missing = client
+        .find_missing_chunks(&[node.chunk_hashes[0].clone(), new_c2_hash.clone()])
+        .await
+        .unwrap();
+    assert_eq!(missing, vec![new_c2_hash]);
+    modified_c2.clear();
+
+    // HTTP Range (206 Partial Content) decrypts exact byte slice across chunks.
+    let range_start = CHUNK_SIZE - 5;
+    let range_end = CHUNK_SIZE + 11;
+    let range_resp = http
+        .get(format!(
+            "{}/api/drive/sync/content?path=docs/big.bin",
+            srv.base_url
+        ))
+        .header(AUTHORIZATION, format!("Bearer {}", srv.token))
+        .header("Range", format!("bytes={range_start}-{range_end}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(range_resp.status(), StatusCode::PARTIAL_CONTENT);
+    let slice = range_resp.bytes().await.unwrap();
+    assert_eq!(slice.as_ref(), &payload[range_start..=range_end]);
+
+    // Move Sync -> Crate (vault): instant metadata move leaves Sync tombstone + Vault live file.
+    let moved = client
+        .drive_move(Space::Sync, "docs/big.bin", Space::Vault, "archive/big.bin")
+        .await
+        .unwrap();
+    assert_eq!(moved.space, "vault");
+    assert_eq!(moved.path, "archive/big.bin");
+    assert_eq!(moved.sha256, node.sha256);
+
+    let sync_live = client
+        .drive_list(Space::Sync, None, true, None)
+        .await
+        .unwrap();
+    assert!(!sync_live.iter().any(|n| n.path == "docs/big.bin"));
+
+    let downloaded = client
+        .drive_download_bytes(Space::Vault, "archive/big.bin")
+        .await
+        .unwrap();
+    assert_eq!(downloaded, payload);
+
+    // Soft-delete -> Trash -> Restore brings exact bytes back.
+    client
+        .drive_delete(Space::Vault, "archive/big.bin", false)
+        .await
+        .unwrap();
+    assert!(
+        client
+            .drive_list(Space::Vault, None, true, None)
+            .await
+            .unwrap()
+            .iter()
+            .all(|n| n.path != "archive/big.bin")
+    );
+    let restore_resp = http
+        .post(format!("{}/api/drive/vault/restore", srv.base_url))
+        .header(AUTHORIZATION, format!("Bearer {}", srv.token))
+        .json(&json!({ "path": "archive/big.bin", "device": "water" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(restore_resp.status(), StatusCode::OK);
+    assert_eq!(
+        client
+            .drive_download_bytes(Space::Vault, "archive/big.bin")
+            .await
+            .unwrap(),
+        payload
+    );
+
+    pub_handle.abort();
+}
+
+#[tokio::test]
+async fn three_way_sync_engine_push_pull_delete_and_conflict_recovery() {
+    use chute::drive::Space;
+    use chute::sync::{SyncStateDb, reconcile_once};
+
+    let srv = spawn_server(4 * 1024 * 1024, None).await;
+    let water_dir = TempDir::new().unwrap();
+    let earth_dir = TempDir::new().unwrap();
+    let state_tmp = TempDir::new().unwrap();
+
+    let water_client =
+        ChuteClient::new(srv.base_url.clone(), srv.token.clone(), "water".into()).unwrap();
+    let earth_client =
+        ChuteClient::new(srv.base_url.clone(), srv.token.clone(), "earth".into()).unwrap();
+    let water_db = SyncStateDb::open(&state_tmp.path().join("water.db")).unwrap();
+    let earth_db = SyncStateDb::open(&state_tmp.path().join("earth.db")).unwrap();
+
+    // 1. Water creates notes/todo.md -> pushes -> Earth pulls byte-for-byte.
+    std::fs::create_dir_all(water_dir.path().join("notes")).unwrap();
+    std::fs::write(water_dir.path().join("notes/todo.md"), b"v1 initial").unwrap();
+
+    let s1 = reconcile_once(&water_client, water_dir.path(), &water_db)
+        .await
+        .unwrap();
+    assert!(s1.pushed >= 1);
+
+    let s2 = reconcile_once(&earth_client, earth_dir.path(), &earth_db)
+        .await
+        .unwrap();
+    assert!(s2.pulled >= 1);
+    assert_eq!(
+        std::fs::read(earth_dir.path().join("notes/todo.md")).unwrap(),
+        b"v1 initial"
+    );
+
+    // 2. Offline divergent edits on both machines -> zero data loss conflict copy!
+    std::fs::write(water_dir.path().join("notes/todo.md"), b"v2 from water").unwrap();
+    std::fs::write(
+        earth_dir.path().join("notes/todo.md"),
+        b"v2 from earth offline",
+    )
+    .unwrap();
+
+    let s3 = reconcile_once(&water_client, water_dir.path(), &water_db)
+        .await
+        .unwrap();
+    assert_eq!(s3.pushed, 1);
+
+    let s4 = reconcile_once(&earth_client, earth_dir.path(), &earth_db)
+        .await
+        .unwrap();
+    assert_eq!(s4.conflicts, 1);
+    // Earth now has water's canonical file AND its own conflict copy!
+    assert_eq!(
+        std::fs::read(earth_dir.path().join("notes/todo.md")).unwrap(),
+        b"v2 from water"
+    );
+    let conflict_files: Vec<_> = std::fs::read_dir(earth_dir.path().join("notes"))
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|n| n.contains("earth conflict"))
+        .collect();
+    assert_eq!(conflict_files.len(), 1);
+    assert_eq!(
+        std::fs::read(earth_dir.path().join("notes").join(&conflict_files[0])).unwrap(),
+        b"v2 from earth offline"
+    );
+
+    // Water reconciles and receives Earth's conflict copy too!
+    let _ = reconcile_once(&water_client, water_dir.path(), &water_db)
+        .await
+        .unwrap();
+    assert_eq!(
+        std::fs::read(water_dir.path().join("notes").join(&conflict_files[0])).unwrap(),
+        b"v2 from earth offline"
+    );
+
+    // 3. Moving file Sync -> Crate removes local Sync copy cleanly while keeping it in Crate!
+    water_client
+        .drive_move(Space::Sync, "notes/todo.md", Space::Vault, "notes/todo.md")
+        .await
+        .unwrap();
+    let _ = reconcile_once(&water_client, water_dir.path(), &water_db)
+        .await
+        .unwrap();
+    let _ = reconcile_once(&earth_client, earth_dir.path(), &earth_db)
+        .await
+        .unwrap();
+    assert!(!water_dir.path().join("notes/todo.md").exists());
+    assert!(!earth_dir.path().join("notes/todo.md").exists());
+    assert_eq!(
+        water_client
+            .drive_download_bytes(Space::Vault, "notes/todo.md")
+            .await
+            .unwrap(),
+        b"v2 from water"
+    );
+}
+
+#[tokio::test]
+async fn targeted_airdrop_presence_and_device_filtering() {
+    let srv = spawn_server(1024 * 1024, None).await;
+    let earth_client =
+        ChuteClient::new(srv.base_url.clone(), srv.token.clone(), "earth".into()).unwrap();
+    let water_client =
+        ChuteClient::new(srv.base_url.clone(), srv.token.clone(), "water".into()).unwrap();
+    let phone_client =
+        ChuteClient::new(srv.base_url.clone(), srv.token.clone(), "pixel".into()).unwrap();
+
+    // Open SSE stream from earth -> presence lists earth online.
+    let _sse = earth_client.open_event_stream().await.unwrap();
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    let devs = phone_client.list_devices().await.unwrap();
+    assert!(devs.iter().any(|d| d.device == "earth"));
+
+    // Phone drops text specifically targeted to "earth".
+    let item = phone_client
+        .push_text_targeted("only for earth", None, Some("earth"))
+        .await
+        .unwrap();
+    assert_eq!(item.target_device.as_deref(), Some("earth"));
+
+    let dl_water = TempDir::new().unwrap();
+    let dl_earth = TempDir::new().unwrap();
+    let water_clip = MockClipboard::default();
+    let earth_clip = MockClipboard::default();
+    let water_watcher = Watcher::new(
+        water_clip.clone(),
+        water_client,
+        "water".into(),
+        dl_water.path().to_path_buf(),
+        1024 * 1024,
+    );
+    let earth_watcher = Watcher::new(
+        earth_clip.clone(),
+        earth_client,
+        "earth".into(),
+        dl_earth.path().to_path_buf(),
+        1024 * 1024,
+    );
+
+    water_watcher.handle_remote_item(&item).await.unwrap();
+    earth_watcher.handle_remote_item(&item).await.unwrap();
+    assert!(
+        water_clip.writes().is_empty(),
+        "water must ignore drop targeted to earth"
+    );
+    assert_eq!(earth_clip.writes().len(), 1);
+    assert_eq!(earth_clip.writes()[0].1, b"only for earth");
+}
+
+#[tokio::test]
+async fn isolated_public_share_door_password_burn_zip_and_blind_upload() {
+    use chute::drive::Space;
+
+    let (srv, pub_addr, pub_handle) = spawn_encrypted_server_with_public().await;
+    let pub_base = format!("http://{pub_addr}");
+    let client = ChuteClient::new(srv.base_url.clone(), srv.token.clone(), "water".into()).unwrap();
+    let http = reqwest::Client::new();
+
+    // 1. Public share door MUST isolate private APIs & Web UI with 404 (even with valid bearer token!).
+    for blocked in ["/", "/health", "/api/items", "/api/drive/sync/list"] {
+        let resp = http
+            .get(format!("{pub_base}{blocked}"))
+            .header(AUTHORIZATION, format!("Bearer {}", srv.token))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            resp.status(),
+            StatusCode::NOT_FOUND,
+            "public door must block {blocked}"
+        );
+    }
+
+    // 2. Password-protected burn-after-1 file share.
+    client
+        .drive_put_bytes(Space::Vault, "secret/plan.txt", b"top secret plan")
+        .await
+        .unwrap();
+    let share = client
+        .create_share(
+            Space::Vault,
+            "secret/plan.txt",
+            true,
+            Some("open-sesame"),
+            Some(3600),
+            Some(1),
+            Some("one-time"),
+        )
+        .await
+        .unwrap();
+    let dl_url = format!("{pub_base}/s/{}/download", share.share.token);
+
+    // Wrong password rejected.
+    let wrong = http
+        .get(&dl_url)
+        .query(&[("p", "wrong")])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(wrong.status(), StatusCode::UNAUTHORIZED);
+
+    // Right password succeeds once and burns the link!
+    let ok = http
+        .get(&dl_url)
+        .query(&[("p", "open-sesame")])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ok.status(), StatusCode::OK);
+    assert_eq!(ok.bytes().await.unwrap().as_ref(), b"top secret plan");
+
+    // Second download fails because burn-after-1 was consumed!
+    let burned = http
+        .get(&dl_url)
+        .query(&[("p", "open-sesame")])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(burned.status(), StatusCode::NOT_FOUND);
+
+    // 3. Folder share + streaming ZIP download.
+    client
+        .drive_put_bytes(Space::Vault, "album/a.txt", b"alpha")
+        .await
+        .unwrap();
+    client
+        .drive_put_bytes(Space::Vault, "album/sub/b.txt", b"beta")
+        .await
+        .unwrap();
+    let dir_share = client
+        .create_share(Space::Vault, "album", false, None, Some(3600), None, None)
+        .await
+        .unwrap();
+    let zip_resp = http
+        .get(format!("{pub_base}/s/{}/zip", dir_share.share.token))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(zip_resp.status(), StatusCode::OK);
+    let zip_bytes = zip_resp.bytes().await.unwrap();
+    let mut archive = zip::ZipArchive::new(std::io::Cursor::new(zip_bytes)).unwrap();
+    assert_eq!(archive.len(), 2);
+    let mut names = Vec::new();
+    for i in 0..archive.len() {
+        names.push(archive.by_index(i).unwrap().name().to_owned());
+    }
+    names.sort();
+    assert_eq!(names, vec!["a.txt", "sub/b.txt"]);
+
+    // 4. Blind inbound File Request (/u/<token>) with chunked upload + server whole-file SHA-256!
+    let req_created = client
+        .create_upload_request(
+            Space::Vault,
+            "inbox",
+            None,
+            Some(3600),
+            Some(1024 * 1024),
+            Some("guest drop"),
+        )
+        .await
+        .unwrap();
+    let tok = &req_created.request.token;
+    let u_page = http
+        .get(format!("{pub_base}/u/{tok}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(u_page.status(), StatusCode::OK);
+    let page_html = u_page.text().await.unwrap();
+    assert!(page_html.contains("Drop files below to upload securely"));
+    assert!(
+        !page_html.contains("plan.txt"),
+        "blind upload page must not leak vault files"
+    );
+
+    let guest_bytes = b"hello from a friend outside tailnet".to_vec();
+    let guest_sha = sha256_hex(&guest_bytes);
+    let chunk_resp = http
+        .post(format!("{pub_base}/u/{tok}/chunk/{guest_sha}"))
+        .body(guest_bytes.clone())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(chunk_resp.status(), StatusCode::OK);
+
+    let commit_resp = http
+        .post(format!("{pub_base}/u/{tok}/commit"))
+        .json(&json!({
+            "filename": "friend-note.txt",
+            "mime": "text/plain",
+            "size": guest_bytes.len(),
+            "sha256": "",
+            "chunk_hashes": [guest_sha],
+            "password": null
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(commit_resp.status(), StatusCode::CREATED);
+
+    let stored = client
+        .drive_download_bytes(Space::Vault, "inbox/friend-note.txt")
+        .await
+        .unwrap();
+    assert_eq!(stored, guest_bytes);
+
+    pub_handle.abort();
+}
+
+#[tokio::test]
+async fn mcp_drive_tools_and_embeddable_event_hooks() {
+    let tmp = TempDir::new().unwrap();
+    let store = Arc::new(Store::open(tmp.path(), 3600, 3600).unwrap());
+    let token = "mcp-drive-token".to_owned();
+    let state = AppState::new(store, token.clone(), 4 * 1024 * 1024, None);
+    let mut rx = state.subscribe_events();
+    let app = build_router(state);
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let handle = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let client = ChuteClient::new(format!("http://{addr}"), token, "bridge-mcp".into()).unwrap();
+    let reqs = format!(
+        "{}\n{}\n{}\n{}\n{}\n",
+        json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"drive_put","arguments":{"space":"sync","path":"ai/brief.md","text":"# Brief\nReady."}}}),
+        json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"drive_list","arguments":{"space":"sync","recursive":true}}}),
+        json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"drive_read","arguments":{"space":"sync","path":"ai/brief.md"}}}),
+        json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"drive_move","arguments":{"from_space":"sync","from_path":"ai/brief.md","to_space":"crate","to_path":"archive/brief.md"}}}),
+        json!({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"drive_share","arguments":{"space":"crate","path":"archive/brief.md","max_downloads":1}}}),
+    );
+
+    let mut out = Vec::new();
+    mcp::serve_io(&client, std::io::Cursor::new(reqs.into_bytes()), &mut out)
+        .await
+        .unwrap();
+    let replies: Vec<Value> = String::from_utf8(out)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(replies.len(), 5);
+    for r in &replies {
+        assert_eq!(r["result"]["isError"], json!(false), "MCP error: {r}");
+    }
+    assert!(
+        replies[1]["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("ai/brief.md")
+    );
+    assert_eq!(
+        replies[2]["result"]["content"][0]["text"].as_str().unwrap(),
+        "# Brief\nReady."
+    );
+    assert!(
+        replies[3]["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("vault:archive/brief.md")
+    );
+    assert!(
+        replies[4]["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("/s/")
+    );
+
+    // Verify in-process embeddable event hook fired DriveChanged!
+    let ev = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(ev, chute::SseMessage::DriveChanged { .. }));
+    handle.abort();
 }

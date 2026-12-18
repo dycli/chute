@@ -184,6 +184,15 @@ impl<C: Clipboard> Watcher<C> {
         if item.source_device == self.device {
             return Ok(());
         }
+        if let Some(target) = item.target_device.as_deref()
+            && !target.eq_ignore_ascii_case(&self.device)
+        {
+            debug!(
+                "skipping targeted item #{} meant for '{target}' (this device is '{}')",
+                item.id, self.device
+            );
+            return Ok(());
+        }
 
         // Record sha256 BEFORE writing to clipboard or disk so local watcher
         // callbacks triggered by our write are cleanly suppressed.
@@ -338,10 +347,22 @@ pub async fn run(config: &Config) -> Result<()> {
         run_sse_loop(remote_watcher).await;
     });
 
+    let sync_task = config.sync_dir.clone().map(|sync_dir| {
+        let cfg_clone = config.clone();
+        tokio::spawn(async move {
+            if let Err(e) = crate::sync::run_sync_daemon(&cfg_clone, sync_dir).await {
+                warn!("chute sync daemon exited with error: {e:#}");
+            }
+        })
+    });
+
     let _ = tokio::signal::ctrl_c().await;
     info!("chute watch shutting down");
     local_task.abort();
     remote_task.abort();
+    if let Some(t) = sync_task {
+        t.abort();
+    }
     Ok(())
 }
 

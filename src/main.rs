@@ -1,9 +1,13 @@
 use anyhow::{Context, Result, bail};
-use chute::client::ChuteClient;
+use chute::client::{ChuteClient, DriveCommitResult};
 use chute::clipboard::Clipboard;
 use chute::clipboard::wayland::WaylandClipboard;
 use chute::config::Config;
-use chute::store::{default_filename_for_mime, format_list_line, unique_download_path};
+use chute::drive::Space;
+use chute::store::{
+    default_filename_for_mime, format_bytes, format_list_line, unique_download_path,
+};
+use chute::sync::{SyncStateDb, reconcile_once, run_sync_daemon};
 use clap::{Parser, Subcommand};
 use std::io::{Read, Write};
 use std::path::PathBuf;
@@ -13,7 +17,7 @@ use tracing_subscriber::EnvFilter;
 #[command(
     name = "chute",
     version,
-    about = "Cross-device shared clipboard and file drop"
+    about = "Cross-device Drop, Sync folder, on-demand Crate, and file sharing"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -22,11 +26,26 @@ struct Cli {
 
 #[derive(Subcommand, Debug)]
 enum Command {
-    /// Run the HTTP + SSE server and periodic TTL cleanup
+    /// Run the HTTP + SSE server (plus optional isolated public share listener)
     Serve,
-    /// Watch local Wayland clipboard and subscribe to remote SSE events
+    /// Watch local Wayland clipboard, subscribe to SSE, and run Sync if sync_dir is set
     Watch,
-    /// List recent clipboard items (<id>\t<preview> per line)
+    /// Run the event-driven 3-way Sync folder daemon (or a single pass with --once)
+    Sync {
+        /// Local folder to sync (overrides CHUTE_SYNC_DIR; defaults to ~/Chute/Sync)
+        #[arg(short, long)]
+        dir: Option<PathBuf>,
+        /// Run a single 3-way reconciliation pass and exit
+        #[arg(long)]
+        once: bool,
+    },
+    /// List currently online devices
+    Devices {
+        /// Print raw JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// List recent Drop/clipboard items (<id>\t<preview> per line)
     List {
         /// Maximum number of items (default 50, max 200)
         #[arg(short, long)]
@@ -41,7 +60,7 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
-    /// Send text (arg or stdin) or a file to Chute
+    /// Send text (arg or stdin) or a file to Drop (broadcast or targeted --to <device>)
     Send {
         /// Text to send (reads stdin when omitted or '-')
         text: Option<String>,
@@ -51,11 +70,14 @@ enum Command {
         /// Override filename when uploading a file
         #[arg(long)]
         filename: Option<String>,
+        /// Target a specific online device (AirDrop-style)
+        #[arg(long)]
+        to: Option<String>,
         /// Print created item as JSON
         #[arg(long)]
         json: bool,
     },
-    /// Fetch an item's content to stdout or a file
+    /// Fetch a Drop item's content to stdout or a file
     Get {
         /// Item id
         id: i64,
@@ -63,18 +85,100 @@ enum Command {
         #[arg(short, long)]
         output: Option<PathBuf>,
     },
-    /// Fetch an item and copy it to the local Wayland clipboard
+    /// Fetch a Drop item and copy it to the local Wayland clipboard
     Copy {
         /// Item id
         id: i64,
     },
-    /// Delete a single item by id
+    /// Delete a single Drop item by id
     Delete {
         /// Item id
         id: i64,
     },
-    /// Clear all items and blobs
+    /// Clear all Drop items and blobs
     Clear,
+    /// List files in Sync or Crate (e.g. `chute ls sync` or `chute ls crate:photos`)
+    Ls {
+        /// Target spec: `sync`, `crate`, `sync:dir`, or `crate:dir` (defaults to `sync`)
+        #[arg(default_value = "sync")]
+        spec: String,
+        /// List recursively
+        #[arg(short, long)]
+        recursive: bool,
+        /// Case-insensitive substring search
+        #[arg(short = 'q', long)]
+        query: Option<String>,
+        /// Print raw JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Upload a local file into Sync or Crate using 4 MiB chunked deduplication
+    Put {
+        /// Local file path
+        file: PathBuf,
+        /// Destination spec: `sync:path`, `crate:path`, or `crate:` (uses local filename)
+        dest: String,
+    },
+    /// Download a file from Sync or Crate to stdout or a local path
+    Pull {
+        /// Source spec: `sync:path` or `crate:path`
+        src: String,
+        /// Local output file or directory (defaults to current directory filename)
+        #[arg(short, long)]
+        output: Option<PathBuf>,
+    },
+    /// Instant zero-reupload move or rename within or across Sync <-> Crate
+    Mv {
+        /// Source spec: `sync:path` or `crate:path`
+        from: String,
+        /// Destination spec: `sync:path` or `crate:path`
+        to: String,
+    },
+    /// Move a Sync or Crate file/folder to 30-day Trash (or purge with --permanent)
+    Rm {
+        /// Target spec: `sync:path` or `crate:path`
+        target: String,
+        /// Permanently delete instead of moving to 30-day Trash
+        #[arg(long)]
+        permanent: bool,
+    },
+    /// Create a public share link (/s/<token>) for a file or folder
+    Share {
+        /// Target spec: `sync:path` or `crate:path`
+        target: String,
+        /// Optional lifetime (e.g. `1h`, `24h`, `7d`, or raw seconds)
+        #[arg(short, long)]
+        expires: Option<String>,
+        /// Burn link after N downloads (e.g. `1`)
+        #[arg(short = 'n', long)]
+        max_downloads: Option<i64>,
+        /// Optional password protection
+        #[arg(short, long)]
+        password: Option<String>,
+        /// Freeze share to current file revision
+        #[arg(long)]
+        snapshot: bool,
+        /// Optional human label
+        #[arg(long)]
+        label: Option<String>,
+    },
+    /// Create a blind inbound File Request link (/u/<token>) targeting a folder
+    Request {
+        /// Destination folder spec: `crate:inbox` or `sync:incoming`
+        target: String,
+        /// Optional lifetime (e.g. `24h`, `7d`, or raw seconds)
+        #[arg(short, long)]
+        expires: Option<String>,
+        /// Optional total upload quota in bytes
+        #[arg(long)]
+        max_bytes: Option<u64>,
+        /// Optional password protection
+        #[arg(short, long)]
+        password: Option<String>,
+        /// Optional human label
+        #[arg(long)]
+        label: Option<String>,
+    },
     /// Run the stdio MCP server (newline-delimited JSON-RPC 2.0)
     Mcp,
 }
@@ -83,7 +187,7 @@ enum Command {
 async fn main() -> Result<()> {
     let cli = Cli::parse();
     let default_filter = match cli.command {
-        Command::Serve | Command::Watch => "chute=info",
+        Command::Serve | Command::Watch | Command::Sync { .. } => "chute=info",
         _ => "chute=warn",
     };
     tracing_subscriber::fmt()
@@ -98,6 +202,52 @@ async fn main() -> Result<()> {
     match cli.command {
         Command::Serve => chute::server::serve(&config).await,
         Command::Watch => chute::watch::run(&config).await,
+        Command::Sync { dir, once } => {
+            let sync_dir = dir
+                .or_else(|| config.sync_dir.clone())
+                .unwrap_or_else(default_sync_dir);
+            if once {
+                let client = build_client(&config)?;
+                let state_db = SyncStateDb::open(&config.data_dir.join("sync-state.db"))?;
+                let stats = reconcile_once(&client, &sync_dir, &state_db).await?;
+                println!(
+                    "synced {}: pushed={} pulled={} del_local={} del_remote={} conflicts={}",
+                    sync_dir.display(),
+                    stats.pushed,
+                    stats.pulled,
+                    stats.deleted_local,
+                    stats.deleted_remote,
+                    stats.conflicts
+                );
+                Ok(())
+            } else {
+                run_sync_daemon(&config, sync_dir).await
+            }
+        }
+        Command::Devices { json } => {
+            let client = build_client(&config)?;
+            let devices = client.list_devices().await?;
+            if json {
+                let vals: Vec<_> = devices
+                    .iter()
+                    .map(|d| {
+                        serde_json::json!({
+                            "device": d.device,
+                            "connections": d.connections,
+                            "last_seen": d.last_seen,
+                        })
+                    })
+                    .collect();
+                println!("{}", serde_json::to_string_pretty(&vals)?);
+            } else if devices.is_empty() {
+                println!("no devices online");
+            } else {
+                for d in devices {
+                    println!("{}\t{} active", d.device, d.connections);
+                }
+            }
+            Ok(())
+        }
         Command::Mcp => chute::mcp::serve(&config).await,
         Command::List {
             limit,
@@ -121,11 +271,14 @@ async fn main() -> Result<()> {
             text,
             file,
             filename,
+            to,
             json,
         } => {
             let client = build_client(&config)?;
             let item = if let Some(path) = file {
-                client.upload_file(&path, filename.as_deref()).await?
+                client
+                    .upload_file_targeted(&path, filename.as_deref(), to.as_deref())
+                    .await?
             } else {
                 let payload = match text.as_deref() {
                     Some("-") | None => {
@@ -140,7 +293,9 @@ async fn main() -> Result<()> {
                     }
                     Some(t) => t.to_owned(),
                 };
-                client.push_text(&payload, None).await?
+                client
+                    .push_text_targeted(&payload, None, to.as_deref())
+                    .await?
             };
             if json {
                 println!("{}", serde_json::to_string_pretty(&item)?);
@@ -211,10 +366,230 @@ async fn main() -> Result<()> {
             let client = build_client(&config)?;
             client.clear_items().await
         }
+        Command::Ls {
+            spec,
+            recursive,
+            query,
+            json,
+        } => {
+            let (space, prefix) = parse_spec(&spec)?;
+            let client = build_client(&config)?;
+            let nodes = client
+                .drive_list(
+                    space,
+                    if prefix.is_empty() {
+                        None
+                    } else {
+                        Some(&prefix)
+                    },
+                    recursive,
+                    query.as_deref(),
+                )
+                .await?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&nodes)?);
+            } else {
+                for n in nodes {
+                    if n.kind == "dir" {
+                        println!("dir\t-\t{}/", n.path);
+                    } else {
+                        println!("file\t{}\t{}", format_bytes(n.size), n.path);
+                    }
+                }
+            }
+            Ok(())
+        }
+        Command::Put { file, dest } => {
+            let (space, raw_path) = parse_spec(&dest)?;
+            let remote_path = if raw_path.is_empty() || raw_path.ends_with('/') {
+                let fname = file
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .context("input file has no filename")?;
+                if raw_path.is_empty() {
+                    fname
+                } else {
+                    format!("{}{fname}", raw_path)
+                }
+            } else {
+                raw_path
+            };
+            let client = build_client(&config)?;
+            match client
+                .drive_put_file(space, &file, &remote_path, None)
+                .await?
+            {
+                DriveCommitResult::Committed(n) | DriveCommitResult::Conflict(n) => {
+                    println!(
+                        "stored {}:{} ({}, rev {})",
+                        n.space,
+                        n.path,
+                        format_bytes(n.size),
+                        n.rev
+                    );
+                }
+            }
+            Ok(())
+        }
+        Command::Pull { src, output } => {
+            let (space, remote_path) = parse_spec(&src)?;
+            if remote_path.is_empty() {
+                bail!("pull requires a file path (e.g. crate:docs/file.pdf)");
+            }
+            let client = build_client(&config)?;
+            let fname = remote_path.rsplit('/').next().unwrap_or("download.bin");
+            let dest = match output {
+                Some(p) if p.is_dir() => p.join(fname),
+                Some(p) => p,
+                None => PathBuf::from(fname),
+            };
+            let n = client
+                .drive_download_to_file(space, &remote_path, &dest)
+                .await?;
+            eprintln!("saved {n} bytes to {}", dest.display());
+            Ok(())
+        }
+        Command::Mv { from, to } => {
+            let (from_space, from_path) = parse_spec(&from)?;
+            let (to_space, to_raw) = parse_spec(&to)?;
+            if from_path.is_empty() {
+                bail!("mv source requires a path");
+            }
+            let to_path = if to_raw.is_empty() || to_raw.ends_with('/') {
+                let leaf = from_path.rsplit('/').next().unwrap_or(&from_path);
+                if to_raw.is_empty() {
+                    leaf.to_owned()
+                } else {
+                    format!("{to_raw}{leaf}")
+                }
+            } else {
+                to_raw
+            };
+            let client = build_client(&config)?;
+            let node = client
+                .drive_move(from_space, &from_path, to_space, &to_path)
+                .await?;
+            println!(
+                "moved {}:{} -> {}:{} (rev {})",
+                from_space.as_str(),
+                from_path,
+                node.space,
+                node.path,
+                node.rev
+            );
+            Ok(())
+        }
+        Command::Rm { target, permanent } => {
+            let (space, path) = parse_spec(&target)?;
+            if path.is_empty() {
+                bail!("rm requires a path");
+            }
+            let client = build_client(&config)?;
+            client.drive_delete(space, &path, permanent).await?;
+            if permanent {
+                println!("permanently deleted {}:{}", space.as_str(), path);
+            } else {
+                println!("moved {}:{} to Trash", space.as_str(), path);
+            }
+            Ok(())
+        }
+        Command::Share {
+            target,
+            expires,
+            max_downloads,
+            password,
+            snapshot,
+            label,
+        } => {
+            let (space, path) = parse_spec(&target)?;
+            if path.is_empty() {
+                bail!("share requires a file or folder path");
+            }
+            let expires_in_secs = match expires.as_deref() {
+                Some(s) => Some(parse_duration_secs(s)?),
+                None => None,
+            };
+            let client = build_client(&config)?;
+            let created = client
+                .create_share(
+                    space,
+                    &path,
+                    snapshot,
+                    password.as_deref(),
+                    expires_in_secs,
+                    max_downloads,
+                    label.as_deref(),
+                )
+                .await?;
+            println!("{}", created.url);
+            Ok(())
+        }
+        Command::Request {
+            target,
+            expires,
+            max_bytes,
+            password,
+            label,
+        } => {
+            let (space, dir) = parse_spec(&target)?;
+            let expires_in_secs = match expires.as_deref() {
+                Some(s) => Some(parse_duration_secs(s)?),
+                None => None,
+            };
+            let client = build_client(&config)?;
+            let created = client
+                .create_upload_request(
+                    space,
+                    &dir,
+                    password.as_deref(),
+                    expires_in_secs,
+                    max_bytes,
+                    label.as_deref(),
+                )
+                .await?;
+            println!("{}", created.url);
+            Ok(())
+        }
     }
 }
 
 fn build_client(config: &Config) -> Result<ChuteClient> {
     let token = config.require_token()?.to_owned();
     ChuteClient::new(config.url.clone(), token, config.device.clone())
+}
+
+fn default_sync_dir() -> PathBuf {
+    std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .map(|h| h.join("Chute").join("Sync"))
+        .unwrap_or_else(|| PathBuf::from("Chute/Sync"))
+}
+
+fn parse_spec(spec: &str) -> Result<(Space, String)> {
+    let trimmed = spec.trim();
+    if let Some((left, right)) = trimmed.split_once(':') {
+        let space = Space::parse(left)?;
+        Ok((space, right.trim_start_matches('/').to_owned()))
+    } else {
+        let space = Space::parse(trimmed)?;
+        Ok((space, String::new()))
+    }
+}
+
+fn parse_duration_secs(raw: &str) -> Result<i64> {
+    let s = raw.trim().to_ascii_lowercase();
+    if let Some(n) = s.strip_suffix('d') {
+        return Ok(n.parse::<i64>().context("invalid day duration")? * 86_400);
+    }
+    if let Some(n) = s.strip_suffix('h') {
+        return Ok(n.parse::<i64>().context("invalid hour duration")? * 3_600);
+    }
+    if let Some(n) = s.strip_suffix('m') {
+        return Ok(n.parse::<i64>().context("invalid minute duration")? * 60);
+    }
+    if let Some(n) = s.strip_suffix('s') {
+        return n.parse::<i64>().context("invalid second duration");
+    }
+    s.parse::<i64>()
+        .with_context(|| format!("invalid duration '{raw}' (use e.g. 30m, 24h, 7d, or seconds)"))
 }

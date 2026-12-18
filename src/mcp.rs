@@ -1,8 +1,10 @@
 //! `chute mcp`: a lightweight stdio MCP server (newline-delimited JSON-RPC 2.0)
-//! exposing shared clipboard history and push tools over the Chute HTTP API.
+//! exposing Chute's 3 baskets (Drop/Clipboard, Sync, Crate) and share links
+//! over the Chute HTTP API.
 
-use crate::client::ChuteClient;
+use crate::client::{ChuteClient, DriveCommitResult};
 use crate::config::Config;
+use crate::drive::Space;
 use crate::store::{default_filename_for_mime, format_bytes, unique_download_path};
 use anyhow::Result;
 use base64::Engine;
@@ -11,10 +13,14 @@ use std::path::PathBuf;
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 
 const SMALL_BINARY_PREVIEW_MAX: u64 = 4096;
+const DRIVE_INLINE_TEXT_MAX: usize = 65_536;
 
 pub const RULES: &str = "\
-Chute is the shared cross-device clipboard and file drop service.
-Use clipboard_list to browse or search recent items, clipboard_read to fetch full text or save a binary/image/file to disk with save_to, and clipboard_push to send text or a local file to other devices.";
+Chute is the all-in-one cross-device clipboard, instant AirDrop, Sync folder, on-demand Crate, and file sharing service.
+- Drop (Clipboard & AirDrop): clipboard_list, clipboard_read, clipboard_push (supports target_device to drop directly to a specific device), devices_list.
+- Sync (space='sync'): auto-synced permanent files across desktops.
+- Crate (space='crate' or 'vault'): permanent on-demand cloud storage, never auto-downloaded to laptops/phone.
+Use drive_list, drive_read, drive_put, drive_move (instant zero-reupload move within or across sync <-> crate), and drive_share (create public download links).";
 
 pub fn tools() -> Value {
     let schema = |props: Value, req: &[&str]| {
@@ -27,7 +33,7 @@ pub fn tools() -> Value {
     json!([
         {
             "name": "clipboard_list",
-            "description": "List recent shared clipboard items newest first, optionally filtered by a case-insensitive substring query.",
+            "description": "List recent Drop/clipboard items newest first, optionally filtered by a case-insensitive substring query.",
             "inputSchema": schema(
                 json!({
                     "limit": { "type": "integer", "description": "Maximum number of items to return (default 20, max 200)" },
@@ -43,10 +49,10 @@ pub fn tools() -> Value {
         },
         {
             "name": "clipboard_read",
-            "description": "Read a clipboard item by id. Returns full text for text/url items, or metadata for binary items (and writes raw bytes to save_to if provided).",
+            "description": "Read a Drop/clipboard item by id. Returns full text for text/url items, or metadata for binary items (and writes raw bytes to save_to if provided).",
             "inputSchema": schema(
                 json!({
-                    "id": { "type": "integer", "description": "Clipboard item id from clipboard_list" },
+                    "id": { "type": "integer", "description": "Item id from clipboard_list" },
                     "save_to": { "type": "string", "description": "Optional local file or directory path to save the raw item content" }
                 }),
                 &["id"]
@@ -59,12 +65,13 @@ pub fn tools() -> Value {
         },
         {
             "name": "clipboard_push",
-            "description": "Push text/URL or a local file into Chute so connected devices receive it.",
+            "description": "Drop text/URL or a local file into Chute so connected devices (or a single target_device) receive it immediately.",
             "inputSchema": schema(
                 json!({
                     "text": { "type": "string", "description": "Text or URL to push (mutually exclusive with file_path)" },
                     "file_path": { "type": "string", "description": "Path to a local file to upload (mutually exclusive with text)" },
-                    "filename": { "type": "string", "description": "Optional filename override when uploading file_path" }
+                    "filename": { "type": "string", "description": "Optional filename override when uploading file_path" },
+                    "target_device": { "type": "string", "description": "Optional device name (from devices_list) for a targeted AirDrop-style delivery" }
                 }),
                 &[]
             ),
@@ -72,6 +79,108 @@ pub fn tools() -> Value {
                 "readOnlyHint": false,
                 "destructiveHint": false,
                 "openWorldHint": false
+            }
+        },
+        {
+            "name": "devices_list",
+            "description": "List currently connected Chute devices online right now.",
+            "inputSchema": schema(json!({}), &[]),
+            "annotations": {
+                "readOnlyHint": true,
+                "destructiveHint": false,
+                "openWorldHint": false
+            }
+        },
+        {
+            "name": "drive_list",
+            "description": "List or search files and folders in Sync ('sync') or Crate ('crate'/'vault').",
+            "inputSchema": schema(
+                json!({
+                    "space": { "type": "string", "enum": ["sync", "crate", "vault"], "description": "Basket to list: 'sync' or 'crate' (alias 'vault')" },
+                    "prefix": { "type": "string", "description": "Optional folder path prefix (e.g. 'projects/notes')" },
+                    "recursive": { "type": "boolean", "description": "If true, list all descendants recursively" },
+                    "query": { "type": "string", "description": "Optional case-insensitive substring search across paths" }
+                }),
+                &["space"]
+            ),
+            "annotations": {
+                "readOnlyHint": true,
+                "destructiveHint": false,
+                "openWorldHint": false
+            }
+        },
+        {
+            "name": "drive_read",
+            "description": "Read a file from Sync or Crate. Returns UTF-8 text inline (up to 64 KiB) or downloads raw bytes to save_to.",
+            "inputSchema": schema(
+                json!({
+                    "space": { "type": "string", "enum": ["sync", "crate", "vault"], "description": "Basket: 'sync' or 'crate'" },
+                    "path": { "type": "string", "description": "Normalized relative file path (e.g. 'notes/todo.md')" },
+                    "save_to": { "type": "string", "description": "Optional local path to save the file (recommended for binary or large files)" }
+                }),
+                &["space", "path"]
+            ),
+            "annotations": {
+                "readOnlyHint": true,
+                "destructiveHint": false,
+                "openWorldHint": false
+            }
+        },
+        {
+            "name": "drive_put",
+            "description": "Upload text or a local file into Sync or Crate using resumable 4 MiB content-addressed chunk deduplication.",
+            "inputSchema": schema(
+                json!({
+                    "space": { "type": "string", "enum": ["sync", "crate", "vault"], "description": "Destination basket: 'sync' or 'crate'" },
+                    "path": { "type": "string", "description": "Destination relative path (e.g. 'reports/q4.pdf')" },
+                    "text": { "type": "string", "description": "UTF-8 text content to write (mutually exclusive with file_path)" },
+                    "file_path": { "type": "string", "description": "Local file path to upload (mutually exclusive with text)" }
+                }),
+                &["space", "path"]
+            ),
+            "annotations": {
+                "readOnlyHint": false,
+                "destructiveHint": false,
+                "openWorldHint": false
+            }
+        },
+        {
+            "name": "drive_move",
+            "description": "Instant zero-reupload move or rename within a basket or between Sync and Crate.",
+            "inputSchema": schema(
+                json!({
+                    "from_space": { "type": "string", "enum": ["sync", "crate", "vault"] },
+                    "from_path": { "type": "string" },
+                    "to_space": { "type": "string", "enum": ["sync", "crate", "vault"] },
+                    "to_path": { "type": "string" }
+                }),
+                &["from_space", "from_path", "to_space", "to_path"]
+            ),
+            "annotations": {
+                "readOnlyHint": false,
+                "destructiveHint": false,
+                "openWorldHint": false
+            }
+        },
+        {
+            "name": "drive_share",
+            "description": "Create a public share URL (/s/<token>) for a file or folder in Sync or Crate.",
+            "inputSchema": schema(
+                json!({
+                    "space": { "type": "string", "enum": ["sync", "crate", "vault"] },
+                    "path": { "type": "string", "description": "Path to file or folder to share" },
+                    "expires_in_secs": { "type": "integer", "description": "Optional lifetime in seconds (e.g. 86400 for 24h)" },
+                    "max_downloads": { "type": "integer", "description": "Optional burn-after-N download limit (e.g. 1)" },
+                    "password": { "type": "string", "description": "Optional password to protect the share link" },
+                    "snapshot": { "type": "boolean", "description": "If true, freeze the share to the file's current revision" },
+                    "label": { "type": "string", "description": "Optional human label for the share" }
+                }),
+                &["space", "path"]
+            ),
+            "annotations": {
+                "readOnlyHint": false,
+                "destructiveHint": false,
+                "openWorldHint": true
             }
         }
     ])
@@ -98,13 +207,19 @@ pub async fn call_tool(
             }
             let mut out = String::new();
             for item in items {
+                let target = item
+                    .target_device
+                    .as_deref()
+                    .map(|t| format!(" -> {t}"))
+                    .unwrap_or_default();
                 out.push_str(&format!(
-                    "#{} [{}] {} ({}) from {}: {}\n",
+                    "#{} [{}] {} ({}) from {}{}: {}\n",
                     item.id,
                     item.kind,
                     item.mime,
                     format_bytes(item.size),
                     item.source_device,
+                    target,
                     item.preview
                 ));
             }
@@ -199,6 +314,10 @@ pub async fn call_tool(
                 .as_str()
                 .map(str::trim)
                 .filter(|s| !s.is_empty());
+            let target_device = args["target_device"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
 
             let mcp_client = client.with_device("bridge-mcp");
             match (text, file_path) {
@@ -208,34 +327,253 @@ pub async fn call_tool(
                 (None, None) => Err("provide either 'text' or 'file_path'".to_owned()),
                 (Some(t), None) => {
                     let item = mcp_client
-                        .push_text(t, None)
+                        .push_text_targeted(t, None, target_device)
                         .await
                         .map_err(|e| format!("clipboard_push failed: {e}"))?;
+                    let dest = target_device
+                        .map(|d| format!(" -> {d}"))
+                        .unwrap_or_default();
                     Ok(format!(
-                        "Pushed #{} [{}] ({}, sha256={}) from {}",
+                        "Pushed #{} [{}] ({}, sha256={}) from {}{}",
                         item.id,
                         item.kind,
                         format_bytes(item.size),
                         item.sha256,
-                        item.source_device
+                        item.source_device,
+                        dest
                     ))
                 }
                 (None, Some(path)) => {
                     let item = mcp_client
-                        .upload_file(std::path::Path::new(path), filename)
+                        .upload_file_targeted(std::path::Path::new(path), filename, target_device)
                         .await
                         .map_err(|e| format!("clipboard_push failed: {e}"))?;
+                    let dest = target_device
+                        .map(|d| format!(" -> {d}"))
+                        .unwrap_or_default();
                     Ok(format!(
-                        "Pushed #{} [{}] {} ({}, sha256={}) from {}",
+                        "Pushed #{} [{}] {} ({}, sha256={}) from {}{}",
                         item.id,
                         item.kind,
                         item.filename.as_deref().unwrap_or("file"),
                         format_bytes(item.size),
                         item.sha256,
-                        item.source_device
+                        item.source_device,
+                        dest
                     ))
                 }
             }
+        }
+        "devices_list" => {
+            let devs = client
+                .list_devices()
+                .await
+                .map_err(|e| format!("devices_list failed: {e}"))?;
+            if devs.is_empty() {
+                return Ok("No devices currently connected.".to_owned());
+            }
+            let lines: Vec<String> = devs
+                .into_iter()
+                .map(|d| format!("{} ({} active stream)", d.device, d.connections))
+                .collect();
+            Ok(lines.join("\n"))
+        }
+        "drive_list" => {
+            let space_str = args["space"]
+                .as_str()
+                .ok_or_else(|| "drive_list requires 'space' ('sync' or 'crate')".to_owned())?;
+            let space = Space::parse(space_str).map_err(|e| e.to_string())?;
+            let prefix = args["prefix"].as_str();
+            let recursive = args["recursive"].as_bool().unwrap_or(false);
+            let query = args["query"].as_str();
+            let nodes = client
+                .drive_list(space, prefix, recursive, query)
+                .await
+                .map_err(|e| format!("drive_list failed: {e}"))?;
+            if nodes.is_empty() {
+                return Ok(format!("No items in {}.", space.as_str()));
+            }
+            let mut out = String::new();
+            for n in nodes {
+                if n.kind == "dir" {
+                    out.push_str(&format!("[dir]  {}/ (rev {})\n", n.path, n.rev));
+                } else {
+                    out.push_str(&format!(
+                        "[file] {} ({}, {}, rev {}, by {})\n",
+                        n.path,
+                        format_bytes(n.size),
+                        n.mime,
+                        n.rev,
+                        n.updated_by
+                    ));
+                }
+            }
+            Ok(out.trim_end().to_owned())
+        }
+        "drive_read" => {
+            let space_str = args["space"]
+                .as_str()
+                .ok_or_else(|| "drive_read requires 'space'".to_owned())?;
+            let space = Space::parse(space_str).map_err(|e| e.to_string())?;
+            let path = args["path"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| "drive_read requires 'path'".to_owned())?;
+            let save_to = args["save_to"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+
+            if let Some(dest_str) = save_to {
+                let dest = PathBuf::from(dest_str);
+                let n = client
+                    .drive_download_to_file(space, path, &dest)
+                    .await
+                    .map_err(|e| format!("drive_read save failed: {e}"))?;
+                return Ok(format!(
+                    "Saved {}:{} -> {} ({} bytes)",
+                    space.as_str(),
+                    path,
+                    dest.display(),
+                    n
+                ));
+            }
+
+            let bytes = client
+                .drive_download_bytes(space, path)
+                .await
+                .map_err(|e| format!("drive_read failed: {e}"))?;
+            if bytes.len() > DRIVE_INLINE_TEXT_MAX {
+                return Ok(format!(
+                    "{}:{} is {} ({} bytes); omitted from context. Pass save_to to write it to disk.",
+                    space.as_str(),
+                    path,
+                    format_bytes(bytes.len() as u64),
+                    bytes.len()
+                ));
+            }
+            match String::from_utf8(bytes) {
+                Ok(text) => Ok(text),
+                Err(err) => {
+                    let raw = err.into_bytes();
+                    Ok(format!(
+                        "{}:{} is binary ({} bytes); pass save_to to write it to disk.",
+                        space.as_str(),
+                        path,
+                        raw.len()
+                    ))
+                }
+            }
+        }
+        "drive_put" => {
+            let space_str = args["space"]
+                .as_str()
+                .ok_or_else(|| "drive_put requires 'space'".to_owned())?;
+            let space = Space::parse(space_str).map_err(|e| e.to_string())?;
+            let path = args["path"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| "drive_put requires 'path'".to_owned())?;
+            let text = args["text"].as_str();
+            let file_path = args["file_path"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+
+            let mcp_client = client.with_device("bridge-mcp");
+            let node = match (text, file_path) {
+                (Some(_), Some(_)) => {
+                    return Err("provide either 'text' or 'file_path', not both".to_owned());
+                }
+                (None, None) => return Err("provide either 'text' or 'file_path'".to_owned()),
+                (Some(t), None) => mcp_client
+                    .drive_put_bytes(space, path, t.as_bytes())
+                    .await
+                    .map_err(|e| format!("drive_put failed: {e}"))?,
+                (None, Some(local)) => match mcp_client
+                    .drive_put_file(space, std::path::Path::new(local), path, None)
+                    .await
+                    .map_err(|e| format!("drive_put failed: {e}"))?
+                {
+                    DriveCommitResult::Committed(n) | DriveCommitResult::Conflict(n) => n,
+                },
+            };
+            Ok(format!(
+                "Stored {}:{} ({}, rev {}, sha256={})",
+                node.space,
+                node.path,
+                format_bytes(node.size),
+                node.rev,
+                node.sha256
+            ))
+        }
+        "drive_move" => {
+            let from_space = Space::parse(
+                args["from_space"]
+                    .as_str()
+                    .ok_or_else(|| "drive_move requires 'from_space'".to_owned())?,
+            )
+            .map_err(|e| e.to_string())?;
+            let to_space = Space::parse(
+                args["to_space"]
+                    .as_str()
+                    .ok_or_else(|| "drive_move requires 'to_space'".to_owned())?,
+            )
+            .map_err(|e| e.to_string())?;
+            let from_path = args["from_path"]
+                .as_str()
+                .ok_or_else(|| "drive_move requires 'from_path'".to_owned())?;
+            let to_path = args["to_path"]
+                .as_str()
+                .ok_or_else(|| "drive_move requires 'to_path'".to_owned())?;
+            let mcp_client = client.with_device("bridge-mcp");
+            let node = mcp_client
+                .drive_move(from_space, from_path, to_space, to_path)
+                .await
+                .map_err(|e| format!("drive_move failed: {e}"))?;
+            Ok(format!(
+                "Moved {}:{} -> {}:{} (rev {})",
+                from_space.as_str(),
+                from_path,
+                node.space,
+                node.path,
+                node.rev
+            ))
+        }
+        "drive_share" => {
+            let space = Space::parse(
+                args["space"]
+                    .as_str()
+                    .ok_or_else(|| "drive_share requires 'space'".to_owned())?,
+            )
+            .map_err(|e| e.to_string())?;
+            let path = args["path"]
+                .as_str()
+                .ok_or_else(|| "drive_share requires 'path'".to_owned())?;
+            let snapshot = args["snapshot"].as_bool().unwrap_or(false);
+            let password = args["password"].as_str().filter(|s| !s.is_empty());
+            let expires_in_secs = args["expires_in_secs"].as_i64();
+            let max_downloads = args["max_downloads"].as_i64();
+            let label = args["label"].as_str().filter(|s| !s.is_empty());
+
+            let created = client
+                .create_share(
+                    space,
+                    path,
+                    snapshot,
+                    password,
+                    expires_in_secs,
+                    max_downloads,
+                    label,
+                )
+                .await
+                .map_err(|e| format!("drive_share failed: {e}"))?;
+            Ok(format!(
+                "Share link created: {}\nspace: {}\npath: {}\nid: {}",
+                created.url, created.share.space, created.share.path, created.share.id
+            ))
         }
         other => Err(format!("no such tool: {other}")),
     }

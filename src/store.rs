@@ -1,3 +1,4 @@
+use crate::crypto::ChunkCipher;
 use anyhow::{Context, Result, bail};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
@@ -28,6 +29,8 @@ pub struct ItemMeta {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub text: Option<String>,
     pub source_device: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_device: Option<String>,
     pub created_at: i64,
     pub expires_at: Option<i64>,
 }
@@ -61,6 +64,7 @@ pub struct NewItem {
     pub text_body: Option<String>,
     pub blob_path: Option<String>,
     pub source_device: String,
+    pub target_device: Option<String>,
     pub created_at: i64,
     pub expires_at: Option<i64>,
 }
@@ -68,9 +72,11 @@ pub struct NewItem {
 pub struct Store {
     conn: Mutex<Connection>,
     blobs_dir: PathBuf,
+    chunks_dir: PathBuf,
     tmp_dir: PathBuf,
     ttl_secs: i64,
     blob_ttl_secs: i64,
+    cipher: ChunkCipher,
 }
 
 pub struct BlobStage {
@@ -164,10 +170,22 @@ impl Drop for BlobStage {
 
 impl Store {
     pub fn open(data_dir: &Path, ttl_secs: i64, blob_ttl_secs: i64) -> Result<Self> {
+        Self::open_with_cipher(data_dir, ttl_secs, blob_ttl_secs, ChunkCipher::disabled())
+    }
+
+    pub fn open_with_cipher(
+        data_dir: &Path,
+        ttl_secs: i64,
+        blob_ttl_secs: i64,
+        cipher: ChunkCipher,
+    ) -> Result<Self> {
         let blobs_dir = data_dir.join("blobs");
+        let chunks_dir = data_dir.join("chunks");
         let tmp_dir = blobs_dir.join(".tmp");
         std::fs::create_dir_all(&tmp_dir)
             .with_context(|| format!("creating data directory {}", tmp_dir.display()))?;
+        std::fs::create_dir_all(&chunks_dir)
+            .with_context(|| format!("creating chunks directory {}", chunks_dir.display()))?;
 
         let db_path = data_dir.join("chute.db");
         let conn = Connection::open(&db_path)
@@ -189,6 +207,7 @@ impl Store {
                 text_body TEXT,
                 blob_path TEXT,
                 source_device TEXT NOT NULL,
+                target_device TEXT,
                 created_at INTEGER NOT NULL,
                 expires_at INTEGER
             );
@@ -198,17 +217,43 @@ impl Store {
         )
         .context("initializing SQLite schema")?;
 
+        let has_target_col: bool = conn
+            .prepare("PRAGMA table_info(items)")?
+            .query_map([], |r| r.get::<_, String>(1))?
+            .filter_map(|r| r.ok())
+            .any(|name| name == "target_device");
+        if !has_target_col {
+            conn.execute("ALTER TABLE items ADD COLUMN target_device TEXT", [])
+                .context("migrating items table to add target_device")?;
+        }
+
+        crate::drive::init_drive_schema(&conn)?;
+
         Ok(Self {
             conn: Mutex::new(conn),
             blobs_dir,
+            chunks_dir,
             tmp_dir,
             ttl_secs,
             blob_ttl_secs,
+            cipher,
         })
+    }
+
+    pub(crate) fn conn(&self) -> &Mutex<Connection> {
+        &self.conn
     }
 
     pub fn blobs_dir(&self) -> &Path {
         &self.blobs_dir
+    }
+
+    pub fn chunks_dir(&self) -> &Path {
+        &self.chunks_dir
+    }
+
+    pub fn cipher(&self) -> &ChunkCipher {
+        &self.cipher
     }
 
     pub fn ttl_secs(&self) -> i64 {
@@ -246,6 +291,19 @@ impl Store {
         filename: Option<&str>,
         source_device: String,
     ) -> Result<InsertOutcome> {
+        self.store_text_targeted(text, requested_kind, mime, filename, source_device, None)
+            .await
+    }
+
+    pub async fn store_text_targeted(
+        &self,
+        text: String,
+        requested_kind: Option<&str>,
+        mime: Option<&str>,
+        filename: Option<&str>,
+        source_device: String,
+        target_device: Option<String>,
+    ) -> Result<InsertOutcome> {
         let now = unix_now();
         let kind = classify_text_kind(&text, requested_kind)?;
         let mime = mime
@@ -271,6 +329,7 @@ impl Store {
                 text_body: Some(text),
                 blob_path: None,
                 source_device,
+                target_device,
                 created_at: now,
                 expires_at,
             });
@@ -293,6 +352,7 @@ impl Store {
             text_body: None,
             blob_path: Some(staged.rel_path),
             source_device,
+            target_device,
             created_at: now,
             expires_at,
         })
@@ -305,6 +365,18 @@ impl Store {
         mime: String,
         filename: Option<String>,
         source_device: String,
+    ) -> Result<InsertOutcome> {
+        self.store_staged_blob_targeted(staged, kind, mime, filename, source_device, None)
+    }
+
+    pub fn store_staged_blob_targeted(
+        &self,
+        staged: StagedBlob,
+        kind: &str,
+        mime: String,
+        filename: Option<String>,
+        source_device: String,
+        target_device: Option<String>,
     ) -> Result<InsertOutcome> {
         let now = unix_now();
         let kind = validate_kind(kind)?;
@@ -323,6 +395,7 @@ impl Store {
             text_body: None,
             blob_path: Some(staged.rel_path),
             source_device,
+            target_device,
             created_at: now,
             expires_at,
         })
@@ -332,10 +405,9 @@ impl Store {
         let mut conn = self.conn.lock().expect("store mutex poisoned");
         let tx = conn.transaction()?;
 
-        // Check if the latest item has exact same (sha256, kind, filename).
         let latest: Option<ItemMeta> = tx
             .query_row(
-                "SELECT id, kind, mime, filename, size, sha256, preview, text_body, source_device, created_at, expires_at
+                "SELECT id, kind, mime, filename, size, sha256, preview, text_body, source_device, target_device, created_at, expires_at
                  FROM items ORDER BY id DESC LIMIT 1",
                 [],
                 row_to_meta_with_text,
@@ -346,6 +418,7 @@ impl Store {
             && existing.sha256 == item.sha256
             && existing.kind == item.kind
             && existing.filename == item.filename
+            && existing.target_device == item.target_device
         {
             tx.commit()?;
             return Ok(InsertOutcome {
@@ -354,16 +427,14 @@ impl Store {
             });
         }
 
-        // Remove any older duplicate rows with same (sha256, kind, filename); preserve blob on disk
-        // because the newly inserted row references the same blob_path.
         tx.execute(
-            "DELETE FROM items WHERE sha256 = ?1 AND kind = ?2 AND filename IS ?3",
-            params![item.sha256, item.kind, item.filename],
+            "DELETE FROM items WHERE sha256 = ?1 AND kind = ?2 AND filename IS ?3 AND target_device IS ?4",
+            params![item.sha256, item.kind, item.filename, item.target_device],
         )?;
 
         tx.execute(
-            "INSERT INTO items(kind, mime, filename, size, sha256, preview, text_body, blob_path, source_device, created_at, expires_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+            "INSERT INTO items(kind, mime, filename, size, sha256, preview, text_body, blob_path, source_device, target_device, created_at, expires_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
             params![
                 item.kind,
                 item.mime,
@@ -374,6 +445,7 @@ impl Store {
                 item.text_body,
                 item.blob_path,
                 item.source_device,
+                item.target_device,
                 item.created_at,
                 item.expires_at,
             ],
@@ -396,6 +468,7 @@ impl Store {
                 preview: item.preview,
                 text,
                 source_device: item.source_device,
+                target_device: item.target_device,
                 created_at: item.created_at,
                 expires_at: item.expires_at,
             },
@@ -421,7 +494,7 @@ impl Store {
         match (before, q) {
             (Some(before_id), Some(pattern)) => {
                 let mut stmt = conn.prepare(
-                    "SELECT id, kind, mime, filename, size, sha256, preview, source_device, created_at, expires_at
+                    "SELECT id, kind, mime, filename, size, sha256, preview, source_device, target_device, created_at, expires_at
                      FROM items
                      WHERE id < ?1
                        AND (LOWER(preview) LIKE ?2 ESCAPE '\\'
@@ -438,7 +511,7 @@ impl Store {
             }
             (Some(before_id), None) => {
                 let mut stmt = conn.prepare(
-                    "SELECT id, kind, mime, filename, size, sha256, preview, source_device, created_at, expires_at
+                    "SELECT id, kind, mime, filename, size, sha256, preview, source_device, target_device, created_at, expires_at
                      FROM items
                      WHERE id < ?1
                      ORDER BY id DESC
@@ -451,7 +524,7 @@ impl Store {
             }
             (None, Some(pattern)) => {
                 let mut stmt = conn.prepare(
-                    "SELECT id, kind, mime, filename, size, sha256, preview, source_device, created_at, expires_at
+                    "SELECT id, kind, mime, filename, size, sha256, preview, source_device, target_device, created_at, expires_at
                      FROM items
                      WHERE LOWER(preview) LIKE ?1 ESCAPE '\\'
                         OR LOWER(COALESCE(filename, '')) LIKE ?1 ESCAPE '\\'
@@ -467,7 +540,7 @@ impl Store {
             }
             (None, None) => {
                 let mut stmt = conn.prepare(
-                    "SELECT id, kind, mime, filename, size, sha256, preview, source_device, created_at, expires_at
+                    "SELECT id, kind, mime, filename, size, sha256, preview, source_device, target_device, created_at, expires_at
                      FROM items
                      ORDER BY id DESC
                      LIMIT ?1",
@@ -485,7 +558,7 @@ impl Store {
         let conn = self.conn.lock().expect("store mutex poisoned");
         let row: Option<(ItemMeta, Option<String>)> = conn
             .query_row(
-                "SELECT id, kind, mime, filename, size, sha256, preview, text_body, blob_path, source_device, created_at, expires_at
+                "SELECT id, kind, mime, filename, size, sha256, preview, text_body, blob_path, source_device, target_device, created_at, expires_at
                  FROM items WHERE id = ?1",
                 [id],
                 |r| {
@@ -507,8 +580,9 @@ impl Store {
                             preview: r.get(6)?,
                             text,
                             source_device: r.get(9)?,
-                            created_at: r.get(10)?,
-                            expires_at: r.get(11)?,
+                            target_device: r.get(10)?,
+                            created_at: r.get(11)?,
+                            expires_at: r.get(12)?,
                         },
                         blob_path,
                     ))
@@ -539,7 +613,7 @@ impl Store {
         let conn = self.conn.lock().expect("store mutex poisoned");
         let row: Option<(ItemMeta, Option<String>, Option<String>)> = conn
             .query_row(
-                "SELECT id, kind, mime, filename, size, sha256, preview, text_body, blob_path, source_device, created_at, expires_at
+                "SELECT id, kind, mime, filename, size, sha256, preview, text_body, blob_path, source_device, target_device, created_at, expires_at
                  FROM items WHERE id = ?1",
                 [id],
                 |r| {
@@ -558,8 +632,9 @@ impl Store {
                             preview: r.get(6)?,
                             text: None,
                             source_device: r.get(9)?,
-                            created_at: r.get(10)?,
-                            expires_at: r.get(11)?,
+                            target_device: r.get(10)?,
+                            created_at: r.get(11)?,
+                            expires_at: r.get(12)?,
                         },
                         text_body,
                         blob_path,
@@ -920,8 +995,9 @@ fn row_to_meta_list(r: &rusqlite::Row<'_>) -> rusqlite::Result<ItemMeta> {
         preview: r.get(6)?,
         text: None,
         source_device: r.get(7)?,
-        created_at: r.get(8)?,
-        expires_at: r.get(9)?,
+        target_device: r.get(8)?,
+        created_at: r.get(9)?,
+        expires_at: r.get(10)?,
     })
 }
 
@@ -940,8 +1016,9 @@ fn row_to_meta_with_text(r: &rusqlite::Row<'_>) -> rusqlite::Result<ItemMeta> {
         preview: r.get(6)?,
         text,
         source_device: r.get(8)?,
-        created_at: r.get(9)?,
-        expires_at: r.get(10)?,
+        target_device: r.get(9)?,
+        created_at: r.get(10)?,
+        expires_at: r.get(11)?,
     })
 }
 
@@ -1020,6 +1097,7 @@ mod tests {
             preview: "hello\tworld\nnext".into(),
             text: None,
             source_device: "water".into(),
+            target_device: None,
             created_at: 1,
             expires_at: None,
         };
