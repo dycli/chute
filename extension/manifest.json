@@ -1,0 +1,61 @@
+{
+  "manifest_version": 3,
+  "name": "Chute Vault",
+  "version": "0.3.0",
+  "description": "Zero-knowledge autofill for passwords, 2FA, credit cards, API keys, passkeys, and JIT AI agent approvals powered by Chute.",
+  "permissions": [
+    "storage",
+    "activeTab",
+    "clipboardWrite",
+    "alarms"
+  ],
+  "host_permissions": [
+    "https://chute.su.is/*",
+    "http://127.0.0.1/*",
+    "http://localhost/*"
+  ],
+  "optional_host_permissions": [
+    "https://*/*",
+    "http://*/*"
+  ],
+  "icons": {
+    "16": "icons/icon16.png",
+    "48": "icons/icon48.png",
+    "128": "icons/icon128.png"
+  },
+  "action": {
+    "default_popup": "popup.html",
+    "default_title": "Chute Vault",
+    "default_icon": {
+      "16": "icons/icon16.png",
+      "48": "icons/icon48.png",
+      "128": "icons/icon128.png"
+    }
+  },
+  "background": {
+    "service_worker": "background.js",
+    "type": "module"
+  },
+  "content_scripts": [
+    {
+      "matches": ["https://*/*", "http://*/*"],
+      "js": ["content.js"],
+      "run_at": "document_idle",
+      "all_frames": false
+    }
+  ],
+  "commands": {
+    "autofill-login": {
+      "suggested_key": {
+        "default": "Alt+Shift+L"
+      },
+      "description": "Autofill matching Chute login on the active page"
+    },
+    "generate-password": {
+      "suggested_key": {
+        "default": "Alt+Shift+G"
+      },
+      "description": "Generate and copy a strong password"
+    }
+  }
+}

@@ -1,0 +1,370 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<title>Chute Vault</title>
+<style>
+  :root {
+    --bg: #0f0f10;
+    --surface: #18181b;
+    --surface2: #222226;
+    --border: #2a2a2f;
+    --fg: #f4f4f5;
+    --muted: #a1a1aa;
+    --accent: #f4f4f5;
+    --accent-fg: #09090b;
+    --warn: #f59e0b;
+    --warn-bg: rgba(245, 158, 11, 0.12);
+    --danger: #ef4444;
+    --ok: #22c55e;
+  }
+  @media (prefers-color-scheme: light) {
+    :root {
+      --bg: #fafafa;
+      --surface: #ffffff;
+      --surface2: #f4f4f5;
+      --border: #e4e4e7;
+      --fg: #18181b;
+      --muted: #71717a;
+      --accent: #18181b;
+      --accent-fg: #ffffff;
+      --warn: #b45309;
+      --warn-bg: rgba(245, 158, 11, 0.12);
+      --danger: #dc2626;
+      --ok: #16a34a;
+    }
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    width: 360px;
+    min-height: 220px;
+    max-height: 560px;
+    overflow-y: auto;
+    background: var(--bg);
+    color: var(--fg);
+    font: 13px/1.4 -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", sans-serif;
+  }
+  .hidden { display: none !important; }
+  header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 10px 12px;
+    border-bottom: 1px solid var(--border);
+    background: var(--surface);
+    position: sticky;
+    top: 0;
+    z-index: 5;
+  }
+  .brand {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    font-weight: 600;
+    font-size: 13px;
+  }
+  .dot {
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    background: var(--muted);
+  }
+  .dot.ok { background: var(--ok); }
+  .dot.warn { background: var(--warn); }
+  .pill {
+    font-size: 11px;
+    color: var(--muted);
+    background: var(--surface2);
+    border: 1px solid var(--border);
+    border-radius: 999px;
+    padding: 1px 7px;
+  }
+  .hdr-actions {
+    display: flex;
+    gap: 4px;
+  }
+  button {
+    font: inherit;
+    font-size: 12px;
+    color: var(--fg);
+    background: var(--surface2);
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    padding: 5px 9px;
+    cursor: pointer;
+    transition: opacity .12s;
+  }
+  button:hover { opacity: 0.88; }
+  button:disabled { opacity: 0.45; cursor: default; }
+  button.primary {
+    background: var(--accent);
+    color: var(--accent-fg);
+    border-color: var(--accent);
+    font-weight: 500;
+  }
+  button.danger {
+    color: var(--danger);
+    border-color: rgba(239, 68, 68, 0.35);
+    background: transparent;
+  }
+  button.sm {
+    padding: 3px 7px;
+    font-size: 11px;
+  }
+  button.icon-btn {
+    padding: 4px 7px;
+    font-size: 11px;
+  }
+  main { padding: 10px 12px 12px; display: flex; flex-direction: column; gap: 10px; }
+  input, select {
+    width: 100%;
+    padding: 7px 9px;
+    font: inherit;
+    font-size: 13px;
+    color: var(--fg);
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    outline: none;
+  }
+  input:focus { border-color: var(--muted); }
+  label {
+    display: block;
+    font-size: 11px;
+    color: var(--muted);
+    margin-bottom: 4px;
+  }
+  .section-label {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    font-size: 11px;
+    font-weight: 600;
+    letter-spacing: 0.04em;
+    text-transform: uppercase;
+    color: var(--muted);
+    margin: 2px 0 4px;
+  }
+  .card {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 9px 10px;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+  .card.approval {
+    border-color: var(--warn);
+    background: var(--warn-bg);
+  }
+  .card-top {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+  }
+  .item-title {
+    font-weight: 600;
+    font-size: 13px;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .item-sub {
+    font-size: 11px;
+    color: var(--muted);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .badge {
+    font-size: 10px;
+    padding: 1px 6px;
+    border-radius: 4px;
+    background: var(--surface2);
+    border: 1px solid var(--border);
+    color: var(--muted);
+    text-transform: uppercase;
+    letter-spacing: 0.03em;
+    flex-shrink: 0;
+  }
+  .row { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; }
+  .totp-btn {
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    letter-spacing: 0.04em;
+  }
+  .empty {
+    text-align: center;
+    color: var(--muted);
+    font-size: 12px;
+    padding: 12px 6px;
+    border: 1px dashed var(--border);
+    border-radius: 8px;
+  }
+  .err { color: var(--danger); font-size: 12px; }
+  .hint { color: var(--muted); font-size: 11px; }
+  .footer {
+    display: flex;
+    justify-content: space-between;
+    gap: 6px;
+    padding-top: 8px;
+    border-top: 1px solid var(--border);
+  }
+  .toast {
+    position: fixed;
+    left: 12px;
+    right: 12px;
+    bottom: 10px;
+    background: var(--accent);
+    color: var(--accent-fg);
+    padding: 7px 10px;
+    border-radius: 7px;
+    font-size: 12px;
+    font-weight: 500;
+    text-align: center;
+    box-shadow: 0 6px 20px rgba(0,0,0,0.35);
+    z-index: 20;
+  }
+  .list { display: flex; flex-direction: column; gap: 6px; }
+</style>
+</head>
+<body>
+  <header>
+    <div class="brand">
+      <span id="statusDot" class="dot"></span>
+      <span>Chute Vault</span>
+      <span id="userPill" class="pill hidden"></span>
+    </div>
+    <div class="hdr-actions">
+      <button id="refreshBtn" class="icon-btn hidden" title="Refresh Vault">Sync</button>
+      <button id="lockBtn" class="icon-btn hidden" title="Lock Vault">Lock</button>
+      <button id="settingsBtn" class="icon-btn" title="Settings">Setup</button>
+    </div>
+  </header>
+
+  <main>
+    <!-- Live JIT Agent Secret Approvals -->
+    <div id="approvalsBox" class="list hidden"></div>
+
+    <!-- Settings Drawer -->
+    <form id="settingsView" class="card hidden">
+      <div class="section-label"><span>Connection</span></div>
+      <div>
+        <label for="setServer">Chute Server URL</label>
+        <input id="setServer" type="url" placeholder="https://chute.su.is" required />
+      </div>
+      <div>
+        <label for="setToken">Bearer Token (optional — blank uses Tailscale SSO)</label>
+        <input id="setToken" type="password" placeholder="cht_... or leave blank on Tailscale" />
+      </div>
+      <div>
+        <label for="setDevice">Device Name</label>
+        <input id="setDevice" type="text" placeholder="brave-water" />
+      </div>
+      <div id="settingsErr" class="err"></div>
+      <div class="row">
+        <button type="submit" class="primary">Save & Connect</button>
+        <button type="button" id="cancelSettingsBtn">Cancel</button>
+      </div>
+    </form>
+
+    <!-- Auth Error View -->
+    <div id="authErrView" class="card hidden">
+      <div class="item-title">Not Connected</div>
+      <div id="authErrText" class="err"></div>
+      <div class="row">
+        <button id="openSetupFromErr" class="primary">Configure Server / Token</button>
+        <button id="retryConnBtn">Retry</button>
+      </div>
+    </div>
+
+    <!-- Locked View -->
+    <form id="lockedView" class="card hidden">
+      <div class="item-title" id="lockHeading">Unlock Zero-Knowledge Vault</div>
+      <div id="lockHint" class="hint">Keys stay strictly in browser session RAM and clear on close.</div>
+      <div id="noProfileBox" class="hidden">
+        <div class="hint">You haven't created a Chute Vault yet. Create one in the Chute web app first, then unlock here.</div>
+        <div class="row" style="margin-top:8px">
+          <button type="button" id="openWebCreateBtn" class="primary">Open Chute Web Vault</button>
+        </div>
+      </div>
+      <div id="unlockInputWrap">
+        <label for="masterPw">Master Password</label>
+        <input id="masterPw" type="password" autocomplete="current-password" placeholder="Enter master password" />
+        <div id="unlockErr" class="err" style="margin-top:6px"></div>
+        <div class="row" style="margin-top:8px">
+          <button type="submit" id="unlockBtn" class="primary">Unlock</button>
+        </div>
+      </div>
+    </form>
+
+    <!-- Unlocked View -->
+    <div id="unlockedView" class="hidden" style="display:flex;flex-direction:column;gap:10px">
+      <!-- Captured Login Save Prompt -->
+      <div id="capturedBox" class="card hidden">
+        <div class="item-title">Save submitted login?</div>
+        <div id="capturedMeta" class="item-sub"></div>
+        <div class="row">
+          <button id="saveCapturedBtn" class="primary sm">Save to Vault</button>
+          <button id="dismissCapturedBtn" class="sm">Dismiss</button>
+        </div>
+      </div>
+
+      <!-- Search -->
+      <input id="searchInput" type="search" placeholder="Search logins, cards, API keys, passkeys…" />
+
+      <!-- Quick Save Form -->
+      <form id="quickSaveForm" class="card hidden">
+        <div class="section-label"><span>Save Login for Current Site</span></div>
+        <input id="qsTitle" type="text" placeholder="Title (e.g. GitHub)" required />
+        <input id="qsUrl" type="url" placeholder="https://..." />
+        <input id="qsUser" type="text" placeholder="Username / email" />
+        <div class="row">
+          <input id="qsPass" type="text" placeholder="Password" style="flex:1" />
+          <button type="button" id="qsGenBtn" class="sm">Gen</button>
+        </div>
+        <input id="qsTotp" type="text" placeholder="TOTP secret or otpauth:// (optional)" />
+        <div class="row">
+          <button type="submit" class="primary sm">Save E2EE</button>
+          <button type="button" id="qsCancelBtn" class="sm">Cancel</button>
+        </div>
+      </form>
+
+      <!-- Current Site Matches -->
+      <div id="siteSection">
+        <div class="section-label">
+          <span id="siteLabel">This Site</span>
+          <span class="row">
+            <button id="addLoginBtn" class="sm">+ Login</button>
+            <button id="addPasskeyBtn" class="sm">+ Passkey</button>
+          </span>
+        </div>
+        <div id="siteList" class="list"></div>
+      </div>
+
+      <!-- Credit Cards Strip -->
+      <div id="cardsSection" class="hidden">
+        <div class="section-label"><span>Credit Cards</span></div>
+        <div id="cardsList" class="list"></div>
+      </div>
+
+      <!-- Search Results / All Items -->
+      <div id="allSection" class="hidden">
+        <div class="section-label"><span id="allLabel">All Vault Items</span></div>
+        <div id="allList" class="list"></div>
+      </div>
+
+      <div class="footer">
+        <button id="genPwBtn" class="sm">Gen Password</button>
+        <button id="toggleAllBtn" class="sm">All Items</button>
+        <button id="openWebBtn" class="sm">Open Chute</button>
+      </div>
+    </div>
+  </main>
+
+  <div id="toast" class="toast hidden"></div>
+  <script type="module" src="popup.js"></script>
+</body>
+</html>

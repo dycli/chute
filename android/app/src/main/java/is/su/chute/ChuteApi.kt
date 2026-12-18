@@ -41,6 +41,9 @@ sealed class SseEvent {
     data class Item(val item: ChuteItem) : SseEvent()
     data class Deleted(val id: Long) : SseEvent()
     data object Cleared : SseEvent()
+    data class DriveChanged(val space: String) : SseEvent()
+    data class VaultChanged(val vaultId: String) : SseEvent()
+    data class ApprovalUpdated(val id: String, val status: String) : SseEvent()
 }
 
 object ChuteApi {
@@ -322,6 +325,18 @@ object ChuteApi {
                             if (id >= 0L) onEvent(SseEvent.Deleted(id))
                         }
                         "cleared" -> onEvent(SseEvent.Cleared)
+                        "drive" -> {
+                            val sp = JSONObject(payload).optString("space", "")
+                            onEvent(SseEvent.DriveChanged(sp))
+                        }
+                        "vault" -> {
+                            val vid = JSONObject(payload).optString("vault_id", "")
+                            onEvent(SseEvent.VaultChanged(vid))
+                        }
+                        "approval" -> {
+                            val obj = JSONObject(payload)
+                            onEvent(SseEvent.ApprovalUpdated(obj.optString("id", ""), obj.optString("status", "")))
+                        }
                     }
                 }
             }
@@ -339,5 +354,290 @@ object ChuteApi {
                 }
             }
         }
+    }
+
+    // =========================================================================
+    // DRIVE (SYNC, CRATE, SHARED SPACES)
+    // =========================================================================
+
+    private fun enc(seg: String): String = ChuteLogic.percentEncodeHeaderValue(seg)
+
+    fun listSpaces(config: ChuteConfig): ApiResult<List<SharedSpace>> {
+        val req = Request.Builder()
+            .url("${config.serverUrl}/api/spaces")
+            .header("Authorization", "Bearer ${config.token}")
+            .get()
+            .build()
+        return execJson(req) { VaultParsers.parseSharedSpaces(it) }
+    }
+
+    fun listDrive(
+        config: ChuteConfig,
+        space: String,
+        prefix: String = "",
+        query: String = "",
+    ): ApiResult<List<DriveNode>> {
+        val qs = buildList {
+            if (query.isNotBlank()) {
+                add("q=${enc(query)}")
+                add("recursive=true")
+            } else if (prefix.isNotBlank()) {
+                add("prefix=${enc(prefix)}")
+            }
+        }.joinToString("&")
+        val url = "${config.serverUrl}/api/drive/${enc(space)}/list" + if (qs.isNotEmpty()) "?$qs" else ""
+        val req = Request.Builder()
+            .url(url)
+            .header("Authorization", "Bearer ${config.token}")
+            .get()
+            .build()
+        return execJson(req) { VaultParsers.parseDriveNodes(it) }
+    }
+
+    fun uploadDriveFile(
+        config: ChuteConfig,
+        space: String,
+        remotePath: String,
+        file: File,
+        mime: String,
+    ): ApiResult<Unit> {
+        val mediaType: MediaType = mime.toMediaTypeOrNull() ?: "application/octet-stream".toMediaType()
+        val body = object : RequestBody() {
+            override fun contentType(): MediaType = mediaType
+            override fun contentLength(): Long = file.length()
+            override fun writeTo(sink: BufferedSink) {
+                file.source().use { sink.writeAll(it) }
+            }
+        }
+        val url = "${config.serverUrl}/api/drive/${enc(space)}/file?path=${enc(remotePath)}&device=${enc(config.deviceName)}"
+        val req = Request.Builder()
+            .url(url)
+            .header("Authorization", "Bearer ${config.token}")
+            .put(body)
+            .build()
+        return execUnit(req)
+    }
+
+    fun downloadDriveFile(
+        config: ChuteConfig,
+        space: String,
+        remotePath: String,
+        targetFile: File,
+    ): ApiResult<File> {
+        val url = "${config.serverUrl}/api/drive/${enc(space)}/content?path=${enc(remotePath)}"
+        val req = Request.Builder()
+            .url(url)
+            .header("Authorization", "Bearer ${config.token}")
+            .get()
+            .build()
+        return try {
+            httpClient.newCall(req).execute().use { resp ->
+                when (resp.code) {
+                    200 -> {
+                        targetFile.parentFile?.mkdirs()
+                        val tmp = File(targetFile.parentFile, "${targetFile.name}.part")
+                        try {
+                            resp.body.byteStream().use { input ->
+                                tmp.outputStream().use { output ->
+                                    input.copyTo(output, bufferSize = 64 * 1024)
+                                }
+                            }
+                            if (targetFile.exists()) targetFile.delete()
+                            if (!tmp.renameTo(targetFile)) {
+                                tmp.copyTo(targetFile, overwrite = true)
+                                tmp.delete()
+                            }
+                            ApiResult.Success(targetFile)
+                        } catch (e: IOException) {
+                            tmp.delete()
+                            throw e
+                        }
+                    }
+                    401, 403 -> ApiResult.Unauthorized
+                    else -> ApiResult.HttpError(resp.code, "HTTP ${resp.code}")
+                }
+            }
+        } catch (e: IOException) {
+            ApiResult.NetworkError(e.message ?: "Network error")
+        }
+    }
+
+    fun moveDriveNode(
+        config: ChuteConfig,
+        fromSpace: String,
+        fromPath: String,
+        toSpace: String,
+        toPath: String,
+    ): ApiResult<Unit> {
+        val payload = JSONObject()
+            .put("from_space", fromSpace)
+            .put("from_path", fromPath)
+            .put("to_space", toSpace)
+            .put("to_path", toPath)
+            .put("device", config.deviceName)
+            .toString()
+        val req = Request.Builder()
+            .url("${config.serverUrl}/api/drive/move")
+            .header("Authorization", "Bearer ${config.token}")
+            .post(payload.toRequestBody(JSON_MEDIA))
+            .build()
+        return execUnit(req)
+    }
+
+    fun deleteDriveNode(config: ChuteConfig, space: String, remotePath: String): ApiResult<Unit> {
+        val url = "${config.serverUrl}/api/drive/${enc(space)}/node?path=${enc(remotePath)}&device=${enc(config.deviceName)}&permanent=false"
+        val req = Request.Builder()
+            .url(url)
+            .header("Authorization", "Bearer ${config.token}")
+            .delete()
+            .build()
+        return execUnit(req)
+    }
+
+    fun createShareLink(config: ChuteConfig, space: String, remotePath: String): ApiResult<String> {
+        val payload = JSONObject()
+            .put("space", space)
+            .put("path", remotePath)
+            .put("expires_in_secs", 7 * 86400)
+            .toString()
+        val req = Request.Builder()
+            .url("${config.serverUrl}/api/shares")
+            .header("Authorization", "Bearer ${config.token}")
+            .post(payload.toRequestBody(JSON_MEDIA))
+            .build()
+        return execJson(req) { body ->
+            val url = JSONObject(body).optString("url", "")
+            if (url.startsWith("/")) "${config.serverUrl}$url" else url
+        }
+    }
+
+    // =========================================================================
+    // ZERO-KNOWLEDGE VAULT & JIT AGENT APPROVALS
+    // =========================================================================
+
+    fun getVaultProfile(config: ChuteConfig): ApiResult<VaultProfile?> {
+        val req = Request.Builder()
+            .url("${config.serverUrl}/api/vault/profile")
+            .header("Authorization", "Bearer ${config.token}")
+            .get()
+            .build()
+        return execJson(req) { body ->
+            val root = JSONObject(body)
+            if (root.isNull("profile")) null else VaultParsers.parseVaultProfile(root.getJSONObject("profile"))
+        }
+    }
+
+    fun putVaultProfile(config: ChuteConfig, payload: JSONObject): ApiResult<VaultProfile> {
+        val req = Request.Builder()
+            .url("${config.serverUrl}/api/vault/profile")
+            .header("Authorization", "Bearer ${config.token}")
+            .put(payload.toString().toRequestBody(JSON_MEDIA))
+            .build()
+        return execJson(req) { VaultParsers.parseVaultProfile(JSONObject(it)) }
+    }
+
+    fun listVaults(config: ChuteConfig): ApiResult<List<VaultSummary>> {
+        val req = Request.Builder()
+            .url("${config.serverUrl}/api/vault/vaults")
+            .header("Authorization", "Bearer ${config.token}")
+            .get()
+            .build()
+        return execJson(req) { VaultParsers.parseVaults(it) }
+    }
+
+    fun createVault(config: ChuteConfig, name: String, kind: String, wrappedKeyJson: String): ApiResult<Unit> {
+        val payload = JSONObject()
+            .put("name", name)
+            .put("kind", kind)
+            .put("wrapped_key", wrappedKeyJson)
+            .toString()
+        val req = Request.Builder()
+            .url("${config.serverUrl}/api/vault/vaults")
+            .header("Authorization", "Bearer ${config.token}")
+            .post(payload.toRequestBody(JSON_MEDIA))
+            .build()
+        return execUnit(req)
+    }
+
+    fun listVaultItems(config: ChuteConfig, vaultId: String): ApiResult<List<VaultItemEnvelope>> {
+        val req = Request.Builder()
+            .url("${config.serverUrl}/api/vault/vaults/${enc(vaultId)}/items")
+            .header("Authorization", "Bearer ${config.token}")
+            .get()
+            .build()
+        return execJson(req) { VaultParsers.parseVaultItems(it) }
+    }
+
+    fun upsertVaultItem(config: ChuteConfig, vaultId: String, payload: JSONObject): ApiResult<Unit> {
+        val req = Request.Builder()
+            .url("${config.serverUrl}/api/vault/vaults/${enc(vaultId)}/items")
+            .header("Authorization", "Bearer ${config.token}")
+            .post(payload.toString().toRequestBody(JSON_MEDIA))
+            .build()
+        return execUnit(req)
+    }
+
+    fun deleteVaultItem(config: ChuteConfig, vaultId: String, itemId: String): ApiResult<Unit> {
+        val url = "${config.serverUrl}/api/vault/vaults/${enc(vaultId)}/items/${enc(itemId)}?device=${enc(config.deviceName)}"
+        val req = Request.Builder()
+            .url(url)
+            .header("Authorization", "Bearer ${config.token}")
+            .delete()
+            .build()
+        return execUnit(req)
+    }
+
+    fun listPendingApprovals(config: ChuteConfig): ApiResult<List<VaultApproval>> {
+        val req = Request.Builder()
+            .url("${config.serverUrl}/api/vault/approvals/pending")
+            .header("Authorization", "Bearer ${config.token}")
+            .get()
+            .build()
+        return execJson(req) { VaultParsers.parsePendingApprovals(it) }
+    }
+
+    fun resolveApproval(
+        config: ChuteConfig,
+        approvalId: String,
+        approve: Boolean,
+        sealedResponse: EcdhEnvelope?,
+    ): ApiResult<Unit> {
+        val payload = JSONObject().apply {
+            put("approve", approve)
+            put("resolved_by", config.deviceName)
+            if (sealedResponse != null) put("sealed_response", sealedResponse.toJson())
+        }
+        val req = Request.Builder()
+            .url("${config.serverUrl}/api/vault/approvals/${enc(approvalId)}/resolve")
+            .header("Authorization", "Bearer ${config.token}")
+            .post(payload.toString().toRequestBody(JSON_MEDIA))
+            .build()
+        return execUnit(req)
+    }
+
+    private fun <T> execJson(req: Request, parse: (String) -> T): ApiResult<T> = try {
+        httpClient.newCall(req).execute().use { resp ->
+            when (resp.code) {
+                in 200..299 -> ApiResult.Success(parse(resp.body.string()))
+                401, 403 -> ApiResult.Unauthorized
+                else -> ApiResult.HttpError(resp.code, "HTTP ${resp.code}")
+            }
+        }
+    } catch (e: IOException) {
+        ApiResult.NetworkError(e.message ?: "Network error")
+    } catch (e: Exception) {
+        ApiResult.HttpError(0, e.message ?: "Parse error")
+    }
+
+    private fun execUnit(req: Request): ApiResult<Unit> = try {
+        httpClient.newCall(req).execute().use { resp ->
+            when (resp.code) {
+                in 200..299, 404 -> ApiResult.Success(Unit)
+                401, 403 -> ApiResult.Unauthorized
+                else -> ApiResult.HttpError(resp.code, "HTTP ${resp.code}")
+            }
+        }
+    } catch (e: IOException) {
+        ApiResult.NetworkError(e.message ?: "Network error")
     }
 }

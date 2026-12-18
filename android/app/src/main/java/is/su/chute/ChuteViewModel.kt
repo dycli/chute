@@ -17,7 +17,16 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import okhttp3.Call
+import org.json.JSONObject
+import java.io.File
 import java.util.UUID
+
+enum class AppTab(val label: String) {
+    DROP("Drop"),
+    SYNC("Sync"),
+    CRATE("Crate"),
+    VAULT("Vault"),
+}
 
 enum class ConnectionIndicator {
     CONNECTED,
@@ -39,6 +48,12 @@ data class MainUiState(
     val settingsBusy: Boolean = false,
     val settingsError: String? = null,
     val nowTickMs: Long = System.currentTimeMillis(),
+    val activeTab: AppTab = AppTab.DROP,
+    val activeDriveSpace: String = "sync",
+    val drivePrefix: String = "",
+    val driveNodes: List<DriveNode> = emptyList(),
+    val sharedSpaces: List<SharedSpace> = emptyList(),
+    val driveBusy: Boolean = false,
 )
 
 class ChuteViewModel(application: Application) : AndroidViewModel(application) {
@@ -48,6 +63,7 @@ class ChuteViewModel(application: Application) : AndroidViewModel(application) {
     val configFlow: StateFlow<ChuteConfig?> = store.configFlow
     val itemsFlow: StateFlow<List<ChuteItem>> = store.itemsFlow
     val outboxFlow: StateFlow<List<OutboxEntry>> = store.outboxFlow
+    val vaultFlow: StateFlow<VaultSessionState> = VaultSession.state
 
     private val _ui = MutableStateFlow(MainUiState())
     val ui: StateFlow<MainUiState> = _ui.asStateFlow()
@@ -74,9 +90,13 @@ class ChuteViewModel(application: Application) : AndroidViewModel(application) {
 
     fun onForegroundStart() {
         _ui.update { it.copy(nowTickMs = System.currentTimeMillis()) }
-        if (store.getConfig() != null) {
+        val cfg = store.getConfig()
+        if (cfg != null) {
             refreshItems()
             startSse()
+            viewModelScope.launch(Dispatchers.IO) {
+                VaultSession.refreshPendingApprovals(cfg)
+            }
         }
     }
 
@@ -138,6 +158,7 @@ class ChuteViewModel(application: Application) : AndroidViewModel(application) {
         val pending = _ui.value.pendingReplaceSetup ?: return
         stopSse()
         store.clearConfig()
+        VaultSession.lock()
         ChuteApplication.cancelPeriodicWidgetSync(appContext)
         ChuteWidgetProvider.updateAll(appContext)
         _ui.update {
@@ -259,6 +280,7 @@ class ChuteViewModel(application: Application) : AndroidViewModel(application) {
         pendingDeletes.values.forEach { it.cancel() }
         pendingDeletes.clear()
         store.clearConfig()
+        VaultSession.lock()
         ChuteApplication.cancelPeriodicWidgetSync(appContext)
         ChuteWidgetProvider.updateAll(appContext)
         _ui.update {
@@ -342,6 +364,19 @@ class ChuteViewModel(application: Application) : AndroidViewModel(application) {
                                 is SseEvent.Cleared -> {
                                     store.clearItems()
                                     ChuteWidgetProvider.updateAll(appContext)
+                                }
+                                is SseEvent.DriveChanged -> {
+                                    if (_ui.value.activeTab == AppTab.SYNC || _ui.value.activeTab == AppTab.CRATE) {
+                                        refreshDrive()
+                                    }
+                                }
+                                is SseEvent.VaultChanged -> {
+                                    if (VaultSession.isUnlocked()) {
+                                        VaultSession.reloadVaultsAndItems(activeConfig)
+                                    }
+                                }
+                                is SseEvent.ApprovalUpdated -> {
+                                    VaultSession.refreshPendingApprovals(activeConfig)
                                 }
                             }
                             _ui.update { it.copy(nowTickMs = System.currentTimeMillis()) }
@@ -588,6 +623,246 @@ class ChuteViewModel(application: Application) : AndroidViewModel(application) {
                 else -> onDone("Couldn't reach Chute")
             }
         }
+    }
+
+    // =========================================================================
+    // TABS, DRIVE (SYNC / CRATE / SHARED SPACES), AND ZERO-KNOWLEDGE VAULT
+    // =========================================================================
+
+    fun selectTab(tab: AppTab) {
+        when (tab) {
+            AppTab.DROP -> _ui.update { it.copy(activeTab = tab) }
+            AppTab.SYNC -> {
+                _ui.update { it.copy(activeTab = tab, activeDriveSpace = "sync", drivePrefix = "") }
+                refreshDrive()
+            }
+            AppTab.CRATE -> {
+                _ui.update { it.copy(activeTab = tab, activeDriveSpace = "vault", drivePrefix = "") }
+                refreshDrive()
+            }
+            AppTab.VAULT -> {
+                _ui.update { it.copy(activeTab = tab) }
+                val cfg = store.getConfig() ?: return
+                viewModelScope.launch(Dispatchers.IO) {
+                    if (VaultSession.isUnlocked()) VaultSession.reloadVaultsAndItems(cfg)
+                    else VaultSession.checkProfileAndApprovals(cfg)
+                }
+            }
+        }
+    }
+
+    fun selectDriveSpace(spaceId: String) {
+        _ui.update { it.copy(activeDriveSpace = spaceId, drivePrefix = "") }
+        refreshDrive()
+    }
+
+    fun openDriveFolder(prefix: String) {
+        _ui.update { it.copy(drivePrefix = prefix.trimEnd('/') + "/") }
+        refreshDrive()
+    }
+
+    fun navigateDriveUp() {
+        val cur = _ui.value.drivePrefix.trimEnd('/')
+        if (cur.isEmpty()) return
+        val parent = cur.substringBeforeLast('/', "")
+        _ui.update { it.copy(drivePrefix = if (parent.isEmpty()) "" else "$parent/") }
+        refreshDrive()
+    }
+
+    fun refreshDrive() {
+        val cfg = store.getConfig() ?: return
+        val space = _ui.value.activeDriveSpace
+        val prefix = _ui.value.drivePrefix
+        viewModelScope.launch {
+            _ui.update { it.copy(driveBusy = true) }
+            val (nodesRes, spacesRes) = withContext(Dispatchers.IO) {
+                ChuteApi.listDrive(cfg, space, prefix) to ChuteApi.listSpaces(cfg)
+            }
+            _ui.update { st ->
+                st.copy(
+                    driveBusy = false,
+                    driveNodes = (nodesRes as? ApiResult.Success)?.data ?: st.driveNodes,
+                    sharedSpaces = (spacesRes as? ApiResult.Success)?.data ?: st.sharedSpaces,
+                )
+            }
+        }
+    }
+
+    fun uploadUrisToDrive(uris: List<Uri>, onFeedback: (String) -> Unit) {
+        val cfg = store.getConfig() ?: return
+        val space = _ui.value.activeDriveSpace
+        val prefix = _ui.value.drivePrefix
+        if (uris.isEmpty()) return
+        viewModelScope.launch {
+            _ui.update { it.copy(driveBusy = true) }
+            var uploaded = 0
+            withContext(Dispatchers.IO) {
+                for (uri in uris) {
+                    val staged = ChuteActions.stageUriToOutbox(
+                        context = appContext,
+                        uri = uri,
+                        batchId = null,
+                        batchSize = 1,
+                    ) ?: continue
+                    val file = staged.filePath?.let(::File) ?: continue
+                    val remoteName = ChuteLogic.sanitizeLocalFilename(staged.filename, "upload.bin")
+                    val remotePath = if (prefix.isEmpty()) remoteName else "$prefix$remoteName"
+                    val res = ChuteApi.uploadDriveFile(cfg, space, remotePath, file, staged.mime)
+                    runCatching { file.delete() }
+                    if (res is ApiResult.Success) uploaded++
+                }
+            }
+            _ui.update { it.copy(driveBusy = false) }
+            refreshDrive()
+            onFeedback(if (uploaded > 0) "Uploaded $uploaded file${if (uploaded > 1) "s" else ""}" else "Upload failed")
+        }
+    }
+
+    fun openDriveNode(node: DriveNode, launch: (Intent) -> Unit, onFeedback: (String) -> Unit) {
+        val cfg = store.getConfig() ?: return
+        val space = _ui.value.activeDriveSpace
+        viewModelScope.launch {
+            _ui.update { it.copy(driveBusy = true) }
+            val safeName = ChuteLogic.sanitizeLocalFilename(node.name, "chute-file")
+            val target = File(store.sharedDir, "drive-${node.rev}-$safeName")
+            val res = withContext(Dispatchers.IO) {
+                if (target.exists() && target.length() == node.size && node.size > 0L) {
+                    ApiResult.Success(target)
+                } else {
+                    ChuteApi.downloadDriveFile(cfg, space, node.path, target)
+                }
+            }
+            _ui.update { it.copy(driveBusy = false) }
+            if (res is ApiResult.Success) {
+                try {
+                    launch(ChuteActions.buildOpenFileIntent(appContext, res.data, node.mime ?: "application/octet-stream"))
+                } catch (_: ActivityNotFoundException) {
+                    launch(ChuteActions.buildShareFileIntent(appContext, res.data, node.mime ?: "application/octet-stream"))
+                }
+            } else {
+                onFeedback("Couldn't download ${node.name}")
+            }
+        }
+    }
+
+    fun shareDriveNodeLink(node: DriveNode, onFeedback: (String) -> Unit) {
+        val cfg = store.getConfig() ?: return
+        val space = _ui.value.activeDriveSpace
+        viewModelScope.launch {
+            val res = withContext(Dispatchers.IO) {
+                ChuteApi.createShareLink(cfg, space, node.path)
+            }
+            if (res is ApiResult.Success && res.data.isNotBlank()) {
+                ChuteActions.copyTextToClipboard(appContext, res.data, showToastFallback = false)
+                onFeedback("Share link copied (7d)")
+            } else {
+                onFeedback("Couldn't create share link")
+            }
+        }
+    }
+
+    fun moveDriveNode(node: DriveNode, toSpace: String, onFeedback: (String) -> Unit) {
+        val cfg = store.getConfig() ?: return
+        val fromSpace = _ui.value.activeDriveSpace
+        viewModelScope.launch {
+            val res = withContext(Dispatchers.IO) {
+                ChuteApi.moveDriveNode(cfg, fromSpace, node.path, toSpace, node.path)
+            }
+            if (res is ApiResult.Success) {
+                refreshDrive()
+                onFeedback("Moved to ${if (toSpace == "sync") "Sync" else "Crate"}")
+            } else {
+                onFeedback("Move failed")
+            }
+        }
+    }
+
+    fun deleteDriveNode(node: DriveNode, onFeedback: (String) -> Unit) {
+        val cfg = store.getConfig() ?: return
+        val space = _ui.value.activeDriveSpace
+        viewModelScope.launch {
+            val res = withContext(Dispatchers.IO) {
+                ChuteApi.deleteDriveNode(cfg, space, node.path)
+            }
+            if (res is ApiResult.Success) {
+                refreshDrive()
+                onFeedback("Moved ${node.name} to trash")
+            } else {
+                onFeedback("Delete failed")
+            }
+        }
+    }
+
+    fun unlockVault(password: String) {
+        val cfg = store.getConfig() ?: return
+        viewModelScope.launch(Dispatchers.IO) {
+            VaultSession.unlock(cfg, password)
+        }
+    }
+
+    fun createVault(password: String) {
+        val cfg = store.getConfig() ?: return
+        viewModelScope.launch(Dispatchers.IO) {
+            VaultSession.createVaultProfile(cfg, password)
+        }
+    }
+
+    fun lockVault() {
+        VaultSession.lock()
+    }
+
+    fun refreshVault() {
+        val cfg = store.getConfig() ?: return
+        viewModelScope.launch(Dispatchers.IO) {
+            if (VaultSession.isUnlocked()) VaultSession.reloadVaultsAndItems(cfg)
+            else VaultSession.checkProfileAndApprovals(cfg)
+        }
+    }
+
+    fun saveVaultItem(
+        vaultId: String?,
+        existingId: String?,
+        kind: String,
+        payload: JSONObject,
+        agentPolicy: String,
+        onDone: (String) -> Unit,
+    ) {
+        val cfg = store.getConfig() ?: return
+        viewModelScope.launch {
+            val res = withContext(Dispatchers.IO) {
+                VaultSession.saveItem(cfg, vaultId, existingId, kind, payload, agentPolicy)
+            }
+            onDone(if (res.isSuccess) "Saved E2EE" else (res.exceptionOrNull()?.message ?: "Save failed"))
+        }
+    }
+
+    fun deleteVaultItem(item: DecryptedVaultItem, onDone: (String) -> Unit) {
+        val cfg = store.getConfig() ?: return
+        viewModelScope.launch {
+            val res = withContext(Dispatchers.IO) {
+                VaultSession.deleteItem(cfg, item.vaultId, item.id)
+            }
+            onDone(if (res.isSuccess) "Deleted ${item.title}" else "Delete failed")
+        }
+    }
+
+    fun resolveApproval(approval: VaultApproval, approve: Boolean, onDone: (String) -> Unit) {
+        val cfg = store.getConfig() ?: return
+        viewModelScope.launch {
+            val res = withContext(Dispatchers.IO) {
+                VaultSession.resolveApproval(cfg, approval, approve)
+            }
+            if (res.isSuccess) {
+                onDone(if (approve) "Approved & sealed E2EE" else "Denied")
+            } else {
+                onDone(res.exceptionOrNull()?.message ?: "Action failed")
+            }
+        }
+    }
+
+    fun copySensitiveValue(value: String, label: String, onFeedback: (String) -> Unit) {
+        ChuteActions.copyTextToClipboard(appContext, value, showToastFallback = false)
+        onFeedback("Copied $label")
     }
 
     override fun onCleared() {

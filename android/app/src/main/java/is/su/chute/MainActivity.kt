@@ -3,7 +3,9 @@ package `is`.su.chute
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
+import android.net.Uri
 import android.os.Bundle
+import android.provider.Settings
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
@@ -55,12 +57,16 @@ import androidx.compose.material.icons.rounded.ContentPaste
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.FolderOpen
 import androidx.compose.material.icons.rounded.Image
+import androidx.compose.material.icons.rounded.Inventory2
 import androidx.compose.material.icons.rounded.Link
 import androidx.compose.material.icons.rounded.PhotoLibrary
+import androidx.compose.material.icons.rounded.Security
 import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.rounded.Share
+import androidx.compose.material.icons.rounded.Sync
 import androidx.compose.material.icons.rounded.Visibility
 import androidx.compose.material.icons.rounded.VisibilityOff
+import androidx.compose.material.icons.rounded.WaterDrop
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -159,6 +165,7 @@ private fun ChuteApp(viewModel: ChuteViewModel) {
     val config by viewModel.configFlow.collectAsState()
     val items by viewModel.itemsFlow.collectAsState()
     val outbox by viewModel.outboxFlow.collectAsState()
+    val vaultState by viewModel.vaultFlow.collectAsState()
     val ui by viewModel.ui.collectAsState()
 
     val snackbarHostState = remember { SnackbarHostState() }
@@ -215,8 +222,10 @@ private fun ChuteApp(viewModel: ChuteViewModel) {
             config = activeConfig,
             items = items.filter { it.id !in ui.hiddenItemIds },
             outbox = outbox,
+            vaultState = vaultState,
             ui = ui,
             snackbarHostState = snackbarHostState,
+            onSelectTab = viewModel::selectTab,
             onRefresh = viewModel::refreshItems,
             onRetryConnection = viewModel::retryConnection,
             onOpenSettings = {
@@ -246,6 +255,63 @@ private fun ChuteApp(viewModel: ChuteViewModel) {
                 }
             },
             onUploadUris = viewModel::uploadUris,
+            onUploadUrisToDrive = { uris ->
+                viewModel.uploadUrisToDrive(uris) { msg ->
+                    scope.launch { snackbarHostState.showSnackbar(msg, duration = SnackbarDuration.Short) }
+                }
+            },
+            onSelectDriveSpace = viewModel::selectDriveSpace,
+            onOpenDriveFolder = viewModel::openDriveFolder,
+            onNavigateDriveUp = viewModel::navigateDriveUp,
+            onRefreshDrive = viewModel::refreshDrive,
+            onOpenDriveNode = { node ->
+                viewModel.openDriveNode(
+                    node = node,
+                    launch = { intent -> context.startActivity(intent) },
+                    onFeedback = { msg ->
+                        scope.launch { snackbarHostState.showSnackbar(msg, duration = SnackbarDuration.Short) }
+                    },
+                )
+            },
+            onShareDriveLink = { node ->
+                viewModel.shareDriveNodeLink(node) { msg ->
+                    scope.launch { snackbarHostState.showSnackbar(msg, duration = SnackbarDuration.Short) }
+                }
+            },
+            onMoveDriveNode = { node, toSpace ->
+                viewModel.moveDriveNode(node, toSpace) { msg ->
+                    scope.launch { snackbarHostState.showSnackbar(msg, duration = SnackbarDuration.Short) }
+                }
+            },
+            onDeleteDriveNode = { node ->
+                viewModel.deleteDriveNode(node) { msg ->
+                    scope.launch { snackbarHostState.showSnackbar(msg, duration = SnackbarDuration.Short) }
+                }
+            },
+            onUnlockVault = viewModel::unlockVault,
+            onCreateVault = viewModel::createVault,
+            onLockVault = viewModel::lockVault,
+            onRefreshVault = viewModel::refreshVault,
+            onCopySensitive = { value, label ->
+                viewModel.copySensitiveValue(value, label) { msg ->
+                    scope.launch { snackbarHostState.showSnackbar(msg, duration = SnackbarDuration.Short) }
+                }
+            },
+            onSaveVaultItem = { vaultId, existingId, kind, payload, policy ->
+                viewModel.saveVaultItem(vaultId, existingId, kind, payload, policy) { msg ->
+                    scope.launch { snackbarHostState.showSnackbar(msg, duration = SnackbarDuration.Short) }
+                }
+            },
+            onDeleteVaultItem = { item ->
+                viewModel.deleteVaultItem(item) { msg ->
+                    scope.launch { snackbarHostState.showSnackbar(msg, duration = SnackbarDuration.Short) }
+                }
+            },
+            onResolveApproval = { apr, approve ->
+                viewModel.resolveApproval(apr, approve) { msg ->
+                    scope.launch { snackbarHostState.showSnackbar(msg, duration = SnackbarDuration.Short) }
+                }
+            },
             onRetryOutbox = viewModel::retryOutbox,
             onDismissOutbox = viewModel::dismissOutbox,
             onCopyItem = { item ->
@@ -486,13 +552,32 @@ private fun ConnectedScreen(
     config: ChuteConfig,
     items: List<ChuteItem>,
     outbox: List<OutboxEntry>,
+    vaultState: VaultSessionState,
     ui: MainUiState,
     snackbarHostState: SnackbarHostState,
+    onSelectTab: (AppTab) -> Unit,
     onRefresh: () -> Unit,
     onRetryConnection: () -> Unit,
     onOpenSettings: () -> Unit,
     onPasteClipboard: () -> Unit,
     onUploadUris: (List<android.net.Uri>) -> Unit,
+    onUploadUrisToDrive: (List<android.net.Uri>) -> Unit,
+    onSelectDriveSpace: (String) -> Unit,
+    onOpenDriveFolder: (String) -> Unit,
+    onNavigateDriveUp: () -> Unit,
+    onRefreshDrive: () -> Unit,
+    onOpenDriveNode: (DriveNode) -> Unit,
+    onShareDriveLink: (DriveNode) -> Unit,
+    onMoveDriveNode: (DriveNode, String) -> Unit,
+    onDeleteDriveNode: (DriveNode) -> Unit,
+    onUnlockVault: (String) -> Unit,
+    onCreateVault: (String) -> Unit,
+    onLockVault: () -> Unit,
+    onRefreshVault: () -> Unit,
+    onCopySensitive: (String, String) -> Unit,
+    onSaveVaultItem: (String?, String?, String, org.json.JSONObject, String) -> Unit,
+    onDeleteVaultItem: (DecryptedVaultItem) -> Unit,
+    onResolveApproval: (VaultApproval, Boolean) -> Unit,
     onRetryOutbox: (String) -> Unit,
     onDismissOutbox: (String) -> Unit,
     onCopyItem: (ChuteItem) -> Unit,
@@ -505,18 +590,72 @@ private fun ConnectedScreen(
     val photoPicker = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.PickMultipleVisualMedia(maxItems = 10),
     ) { uris ->
-        if (uris.isNotEmpty()) onUploadUris(uris)
+        if (uris.isNotEmpty()) {
+            if (ui.activeTab == AppTab.SYNC || ui.activeTab == AppTab.CRATE) onUploadUrisToDrive(uris)
+            else onUploadUris(uris)
+        }
     }
 
     val filePicker = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenMultipleDocuments(),
     ) { uris ->
-        if (uris.isNotEmpty()) onUploadUris(uris)
+        if (uris.isNotEmpty()) {
+            if (ui.activeTab == AppTab.SYNC || ui.activeTab == AppTab.CRATE) onUploadUrisToDrive(uris)
+            else onUploadUris(uris)
+        }
     }
 
     Scaffold(
         containerColor = Ink.paper,
         snackbarHost = { SnackbarHost(snackbarHostState) },
+        bottomBar = {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(Ink.lift)
+                    .navigationBarsPadding(),
+            ) {
+                HorizontalDivider(thickness = 1.dp, color = Ink.hair)
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(58.dp),
+                    horizontalArrangement = Arrangement.SpaceEvenly,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    val tabs = listOf(
+                        AppTab.DROP to Icons.Rounded.WaterDrop,
+                        AppTab.SYNC to Icons.Rounded.Sync,
+                        AppTab.CRATE to Icons.Rounded.Inventory2,
+                        AppTab.VAULT to Icons.Rounded.Security,
+                    )
+                    for ((tab, icon) in tabs) {
+                        val selected = ui.activeTab == tab
+                        Column(
+                            modifier = Modifier
+                                .weight(1f)
+                                .clickable { onSelectTab(tab) }
+                                .padding(vertical = 6.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(2.dp),
+                        ) {
+                            Icon(
+                                imageVector = icon,
+                                contentDescription = tab.label,
+                                tint = if (selected) Ink.ink else Ink.soft,
+                                modifier = Modifier.size(20.dp),
+                            )
+                            Text(
+                                text = tab.label,
+                                fontSize = 11.sp,
+                                fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+                                color = if (selected) Ink.ink else Ink.soft,
+                            )
+                        }
+                    }
+                }
+            }
+        },
         topBar = {
             Column(
                 modifier = Modifier
@@ -621,63 +760,105 @@ private fun ConnectedScreen(
                 )
             }
 
-            PullToRefreshBox(
-                isRefreshing = ui.refreshing,
-                onRefresh = onRefresh,
-                modifier = Modifier.fillMaxSize(),
-            ) {
-                if (items.isEmpty() && outbox.isEmpty()) {
-                    Box(
-                        modifier = Modifier
-                            .fillMaxSize()
-                            .verticalScroll(rememberScrollState())
-                            .padding(32.dp),
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        Column(
-                            horizontalAlignment = Alignment.CenterHorizontally,
-                            verticalArrangement = Arrangement.spacedBy(6.dp),
-                        ) {
-                            Text(
-                                text = "Nothing here yet",
-                                fontFamily = Faces.serif,
-                                fontSize = 18.sp,
-                                color = Ink.ink,
-                            )
-                            Text(
-                                text = "Copy on another device or tap + to send.",
-                                fontSize = 13.sp,
-                                color = Ink.soft,
-                            )
-                        }
-                    }
-                } else {
-                    LazyColumn(
+            ApprovalsBanner(
+                approvals = vaultState.pendingApprovals,
+                vaultUnlocked = vaultState.unlocked,
+                onUnlockNeeded = { onSelectTab(AppTab.VAULT) },
+                onApprove = { onResolveApproval(it, true) },
+                onDeny = { onResolveApproval(it, false) },
+            )
+
+            when (ui.activeTab) {
+                AppTab.DROP -> {
+                    PullToRefreshBox(
+                        isRefreshing = ui.refreshing,
+                        onRefresh = onRefresh,
                         modifier = Modifier.fillMaxSize(),
-                        contentPadding = PaddingValues(bottom = 24.dp),
                     ) {
-                        items(outbox, key = { "outbox-${it.id}" }) { entry ->
-                            OutboxRow(
-                                entry = entry,
-                                onRetry = { onRetryOutbox(entry.id) },
-                                onDismiss = { onDismissOutbox(entry.id) },
-                            )
-                            HorizontalDivider(thickness = 1.dp, color = Ink.hair)
-                        }
-                        items(items, key = { it.id }) { item ->
-                            SwipeableItemRow(
-                                config = config,
-                                item = item,
-                                nowMs = ui.nowTickMs,
-                                busy = ui.busyItemId == item.id,
-                                onCopy = { onCopyItem(item) },
-                                onShare = { onShareItem(item) },
-                                onOpen = { onOpenItem(item) },
-                                onDelete = { onDeleteItem(item) },
-                            )
-                            HorizontalDivider(thickness = 1.dp, color = Ink.hair)
+                        if (items.isEmpty() && outbox.isEmpty()) {
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    .verticalScroll(rememberScrollState())
+                                    .padding(32.dp),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Column(
+                                    horizontalAlignment = Alignment.CenterHorizontally,
+                                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                                ) {
+                                    Text(
+                                        text = "Nothing here yet",
+                                        fontFamily = Faces.serif,
+                                        fontSize = 18.sp,
+                                        color = Ink.ink,
+                                    )
+                                    Text(
+                                        text = "Copy on another device or tap + to send.",
+                                        fontSize = 13.sp,
+                                        color = Ink.soft,
+                                    )
+                                }
+                            }
+                        } else {
+                            LazyColumn(
+                                modifier = Modifier.fillMaxSize(),
+                                contentPadding = PaddingValues(bottom = 24.dp),
+                            ) {
+                                items(outbox, key = { "outbox-${it.id}" }) { entry ->
+                                    OutboxRow(
+                                        entry = entry,
+                                        onRetry = { onRetryOutbox(entry.id) },
+                                        onDismiss = { onDismissOutbox(entry.id) },
+                                    )
+                                    HorizontalDivider(thickness = 1.dp, color = Ink.hair)
+                                }
+                                items(items, key = { it.id }) { item ->
+                                    SwipeableItemRow(
+                                        config = config,
+                                        item = item,
+                                        nowMs = ui.nowTickMs,
+                                        busy = ui.busyItemId == item.id,
+                                        onCopy = { onCopyItem(item) },
+                                        onShare = { onShareItem(item) },
+                                        onOpen = { onOpenItem(item) },
+                                        onDelete = { onDeleteItem(item) },
+                                    )
+                                    HorizontalDivider(thickness = 1.dp, color = Ink.hair)
+                                }
+                            }
                         }
                     }
+                }
+                AppTab.SYNC, AppTab.CRATE -> {
+                    DriveTabContent(
+                        activeSpace = ui.activeDriveSpace,
+                        prefix = ui.drivePrefix,
+                        nodes = ui.driveNodes,
+                        sharedSpaces = ui.sharedSpaces,
+                        busy = ui.driveBusy,
+                        nowMs = ui.nowTickMs,
+                        onSelectSpace = onSelectDriveSpace,
+                        onOpenFolder = onOpenDriveFolder,
+                        onNavigateUp = onNavigateDriveUp,
+                        onRefresh = onRefreshDrive,
+                        onOpenNode = onOpenDriveNode,
+                        onShareLink = onShareDriveLink,
+                        onMoveNode = onMoveDriveNode,
+                        onDeleteNode = onDeleteDriveNode,
+                    )
+                }
+                AppTab.VAULT -> {
+                    VaultTabContent(
+                        vaultState = vaultState,
+                        onUnlock = onUnlockVault,
+                        onCreateVault = onCreateVault,
+                        onLock = onLockVault,
+                        onRefresh = onRefreshVault,
+                        onCopySecret = onCopySensitive,
+                        onSaveItem = onSaveVaultItem,
+                        onDeleteItem = onDeleteVaultItem,
+                    )
                 }
             }
         }
@@ -1212,6 +1393,20 @@ private fun SettingsSheet(
             }
 
             HorizontalDivider(thickness = 1.dp, color = Ink.hair)
+
+            TextButton(
+                onClick = {
+                    runCatching {
+                        val intent = Intent(Settings.ACTION_REQUEST_SET_AUTOFILL_SERVICE).apply {
+                            data = Uri.parse("package:${context.packageName}")
+                        }
+                        context.startActivity(intent)
+                    }
+                },
+                modifier = Modifier.align(Alignment.Start),
+            ) {
+                Text("Enable Android System Autofill", color = Ink.ink, fontWeight = FontWeight.Medium)
+            }
 
             Row(
                 modifier = Modifier.fillMaxWidth(),

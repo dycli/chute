@@ -1,0 +1,101 @@
+package `is`.su.chute
+
+import org.junit.Assert.assertArrayEquals
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertThrows
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import java.nio.charset.StandardCharsets
+
+class VaultCryptoTest {
+
+    @Test
+    fun pbkdf2AndAesGcm_roundtripAndTamperRejection() {
+        val salt = VaultCrypto.randomBytes(16)
+        val mk = VaultCrypto.deriveMasterKey("correct-horse-battery-staple", salt, iterations = 10_000)
+        assertEquals(32, mk.size)
+
+        val aad = "v_personal:vi_123".toByteArray(StandardCharsets.UTF_8)
+        val plain = """{"title":"GitHub","password":"super-secret"}""".toByteArray(StandardCharsets.UTF_8)
+        val (nonce, ct) = VaultCrypto.aesGcmEncrypt(mk, aad, plain)
+        assertEquals(12, nonce.size)
+
+        val opened = VaultCrypto.aesGcmDecrypt(mk, nonce, aad, ct)
+        assertArrayEquals(plain, opened)
+
+        // Wrong AAD must fail AEAD authentication.
+        assertThrows(Exception::class.java) {
+            VaultCrypto.aesGcmDecrypt(mk, nonce, "v_personal:vi_999".toByteArray(StandardCharsets.UTF_8), ct)
+        }
+
+        // Wrong password must fail AEAD authentication.
+        val wrongMk = VaultCrypto.deriveMasterKey("wrong-password", salt, iterations = 10_000)
+        assertThrows(Exception::class.java) {
+            VaultCrypto.aesGcmDecrypt(wrongMk, nonce, aad, ct)
+        }
+    }
+
+    @Test
+    fun ecdhP256Envelope_sealOpenAndWrongKeyRejection() {
+        val (alicePub, alicePriv) = VaultCrypto.generateP256KeyPair()
+        val (_, bobPriv) = VaultCrypto.generateP256KeyPair()
+
+        val secret = """{"STRIPE_SECRET_KEY":"sk_live_chute_test"}""".toByteArray(StandardCharsets.UTF_8)
+        val env = VaultCrypto.ecdhSealToPublicKey(alicePub, secret)
+        assertEquals(VaultCrypto.ECDH_ALG, env.alg)
+
+        val opened = VaultCrypto.ecdhOpenWithPrivateKey(alicePriv, env)
+        assertArrayEquals(secret, opened)
+
+        // Different recipient private key must fail to unwrap.
+        assertThrows(Exception::class.java) {
+            VaultCrypto.ecdhOpenWithPrivateKey(bobPriv, env)
+        }
+    }
+
+    @Test
+    fun totp_rfc6238TestVectorAndOtpauthUri() {
+        // RFC 6238 Appendix B: SHA-1 secret "12345678901234567890" (Base32: GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ)
+        // at unix time 59s -> 6-digit TOTP is 287082 (matches Rust src/vault.rs test).
+        val code = VaultCrypto.computeTotp("GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ", unixSecs = 59L)
+        assertNotNull(code)
+        assertEquals("287082", code!!.raw)
+        assertEquals("287 082", code.formatted)
+        assertEquals(1, code.remainingSec)
+
+        val fromUri = VaultCrypto.computeTotp(
+            "otpauth://totp/GitHub:dylan?secret=GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ&issuer=GitHub",
+            unixSecs = 59L,
+        )
+        assertNotNull(fromUri)
+        assertEquals("287082", fromUri!!.raw)
+    }
+
+    @Test
+    fun luhnAndCardBrandDetection() {
+        assertTrue(VaultCrypto.validateLuhn("3782 822463 10005"))
+        assertEquals("amex", VaultCrypto.detectCardBrand("3782 822463 10005"))
+
+        assertTrue(VaultCrypto.validateLuhn("4111 1111 1111 1111"))
+        assertEquals("visa", VaultCrypto.detectCardBrand("4111 1111 1111 1111"))
+
+        assertFalse(VaultCrypto.validateLuhn("4111 1111 1111 1112"))
+        assertFalse(VaultCrypto.validateLuhn("12345"))
+    }
+
+    @Test
+    fun strictOriginAndPackageMatching_blocksPhishingSubdomains() {
+        assertTrue(VaultCrypto.urlMatchesOrigin("https://github.com/login", "github.com"))
+        assertTrue(VaultCrypto.urlMatchesOrigin("https://github.com", "https://gist.github.com/new"))
+        assertFalse(VaultCrypto.urlMatchesOrigin("https://github.com", "https://github.com.evil.com/login"))
+        assertFalse(VaultCrypto.urlMatchesOrigin("https://github.com", "https://evil-github.com/login"))
+        assertFalse(VaultCrypto.urlMatchesOrigin("https://bank.co.uk", "https://other.co.uk"))
+        assertTrue(VaultCrypto.urlMatchesOrigin("https://bank.co.uk", "https://login.bank.co.uk"))
+        assertFalse(VaultCrypto.urlMatchesOrigin("https://github.com", "javascript:alert(1)"))
+
+        assertTrue(VaultCrypto.packageMatchesDomain("https://github.com", "com.github.android"))
+        assertFalse(VaultCrypto.packageMatchesDomain("https://github.com", "com.evil.app"))
+    }
+}
