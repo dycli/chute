@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Chute
+GenericName=Clipboard, Sync & Vault
+Comment=Cross-device Drop, Sync, Crate, and Zero-Knowledge Vault
+Exec=chute-desktop
+Icon=is.su.chute.Desktop
+Terminal=false
+Categories=Utility;Security;Network;
+StartupWMClass=is.su.chute.Desktop

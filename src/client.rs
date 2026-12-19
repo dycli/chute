@@ -4,7 +4,8 @@ use crate::drive::{
 };
 use crate::store::{ItemMeta, sha256_hex};
 use crate::vault::{
-    AgentSecretRef, VaultApprovalRecord, ecdh_open_with_private_key, generate_p256_keypair,
+    AgentSecretRef, EcdhWrappedEnvelope, VaultApprovalRecord, VaultItemEnvelope, VaultProfile,
+    VaultSummary, ecdh_open_with_private_key, generate_p256_keypair,
 };
 use anyhow::{Context, Result, bail};
 use futures_util::StreamExt;
@@ -100,8 +101,20 @@ impl ChuteClient {
         &self.device
     }
 
+    pub fn base_url(&self) -> &str {
+        &self.base_url
+    }
+
     fn bearer(&self) -> String {
         format!("Bearer {}", self.token)
+    }
+
+    fn auth(&self, req: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
+        if self.token.trim().is_empty() {
+            req
+        } else {
+            req.header(AUTHORIZATION, self.bearer())
+        }
     }
 
     pub async fn list_devices(&self) -> Result<Vec<OnlineDeviceInfo>> {
@@ -949,14 +962,110 @@ impl ChuteClient {
 
     pub async fn vault_agent_refs(&self) -> Result<Vec<AgentSecretRef>> {
         let resp = self
-            .http
-            .get(format!("{}/api/vault/agent-refs", self.base_url))
-            .header(AUTHORIZATION, self.bearer())
+            .auth(
+                self.http
+                    .get(format!("{}/api/vault/agent-refs", self.base_url)),
+            )
             .send()
             .await?;
         let resp = check_status(resp).await?;
         let v: serde_json::Value = resp.json().await?;
         Ok(serde_json::from_value(v["refs"].clone())?)
+    }
+
+    pub async fn promote_item(&self, id: i64, space: Space) -> Result<DriveNode> {
+        let resp = self
+            .auth(
+                self.http
+                    .post(format!("{}/api/items/{id}/promote", self.base_url))
+                    .json(&json!({ "space": space.as_str(), "device": self.device })),
+            )
+            .send()
+            .await?;
+        let resp = check_status(resp).await?;
+        Ok(resp.json().await?)
+    }
+
+    pub async fn vault_get_profile(&self) -> Result<Option<VaultProfile>> {
+        let resp = self
+            .auth(
+                self.http
+                    .get(format!("{}/api/vault/profile", self.base_url)),
+            )
+            .send()
+            .await?;
+        let resp = check_status(resp).await?;
+        let v: serde_json::Value = resp.json().await?;
+        if v["profile"].is_null() {
+            return Ok(None);
+        }
+        Ok(Some(serde_json::from_value(v["profile"].clone())?))
+    }
+
+    pub async fn vault_list_vaults(&self) -> Result<Vec<VaultSummary>> {
+        let resp = self
+            .auth(self.http.get(format!("{}/api/vault/vaults", self.base_url)))
+            .send()
+            .await?;
+        let resp = check_status(resp).await?;
+        let v: serde_json::Value = resp.json().await?;
+        Ok(serde_json::from_value(v["vaults"].clone())?)
+    }
+
+    pub async fn vault_list_items(&self, vault_id: &str) -> Result<Vec<VaultItemEnvelope>> {
+        let resp = self
+            .auth(self.http.get(format!(
+                "{}/api/vault/vaults/{}/items",
+                self.base_url,
+                utf8_percent_encode(vault_id, NON_ALPHANUMERIC)
+            )))
+            .send()
+            .await?;
+        let resp = check_status(resp).await?;
+        let v: serde_json::Value = resp.json().await?;
+        Ok(serde_json::from_value(v["items"].clone())?)
+    }
+
+    pub async fn vault_list_pending_approvals(&self) -> Result<Vec<VaultApprovalRecord>> {
+        let resp = self
+            .auth(
+                self.http
+                    .get(format!("{}/api/vault/approvals/pending", self.base_url)),
+            )
+            .send()
+            .await?;
+        let resp = check_status(resp).await?;
+        let v: serde_json::Value = resp.json().await?;
+        Ok(serde_json::from_value(v["approvals"].clone())?)
+    }
+
+    pub async fn vault_resolve_approval(
+        &self,
+        approval_id: &str,
+        approve: bool,
+        sealed_response: Option<&EcdhWrappedEnvelope>,
+    ) -> Result<()> {
+        let mut body = json!({
+            "approve": approve,
+            "resolved_by": self.device,
+        });
+        if let Some(s) = sealed_response {
+            body["sealed_response"] = serde_json::to_value(s)?;
+        }
+        let resp = self
+            .auth(
+                self.http
+                    .post(format!(
+                        "{}/api/vault/approvals/{}/resolve",
+                        self.base_url,
+                        utf8_percent_encode(approval_id, NON_ALPHANUMERIC)
+                    ))
+                    .json(&body),
+            )
+            .send()
+            .await?;
+        let _ = check_status(resp).await?;
+        Ok(())
     }
 
     /// Requests JIT multi-device approval for a vault item using an ephemeral P-256 ECDH keypair.

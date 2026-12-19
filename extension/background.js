@@ -26,6 +26,8 @@
     lastCapturedLogin: null,
     updateCheckAt: 0,
     updateAvailable: null,
+    linkedCheckAt: 0,
+    linkedDesktop: false,
     user: null,
     authMethod: null,
   };
@@ -71,7 +73,7 @@
     ]);
     if (!s.unlocked || !s.masterKeyB64 || !s.privPkcs8B64) {
       mem.unlocked = false;
-      return false;
+      return tryLinkedDesktopUnlock();
     }
     mem.unlocked = true;
     mem.masterKey = await C.importAesKeyB64(s.masterKeyB64);
@@ -119,6 +121,58 @@
       try {
         await api.storageSessionSet({ ...basePayload, items: [], lastSyncedAt: 0 });
       } catch (_) {}
+    }
+  }
+
+  async function tryLinkedDesktopUnlock() {
+    if (Date.now() - (mem.linkedCheckAt || 0) < 5000) return false;
+    mem.linkedCheckAt = Date.now();
+    const rt = api.raw && api.raw.runtime;
+    if (!rt || typeof rt.sendNativeMessage !== 'function') return false;
+    try {
+      const resp = await new Promise((resolve) => {
+        let settled = false;
+        const done = (v) => {
+          if (settled) return;
+          settled = true;
+          resolve(v);
+        };
+        setTimeout(() => done(null), 1500);
+        try {
+          const ret = rt.sendNativeMessage('is.su.chute', { type: 'GET_SESSION' }, (res) => {
+            if (rt.lastError) done(null);
+            else done(res);
+          });
+          if (ret && typeof ret.then === 'function') ret.then(done, () => done(null));
+        } catch (_) {
+          try {
+            const ret2 = rt.sendNativeMessage('is.su.chute', { type: 'GET_SESSION' });
+            if (ret2 && typeof ret2.then === 'function') ret2.then(done, () => done(null));
+            else done(null);
+          } catch (_) {
+            done(null);
+          }
+        }
+      });
+      if (!resp || !resp.ok || !resp.unlocked || !resp.session) return false;
+      const s = resp.session;
+      if (!s.masterKeyB64 || !s.privPkcs8B64) return false;
+      mem.unlocked = true;
+      mem.linkedDesktop = true;
+      mem.masterKey = await C.importAesKeyB64(s.masterKeyB64);
+      mem.privPkcs8 = C.b64Dec(s.privPkcs8B64);
+      mem.profile = s.profile || null;
+      mem.vaults = s.vaults || [];
+      mem.vaultKeys = new Map();
+      if (s.vaultKeysB64) {
+        for (const [vid, rawB64] of Object.entries(s.vaultKeysB64)) {
+          mem.vaultKeys.set(vid, await C.importAesKeyB64(rawB64));
+        }
+      }
+      await loadAllVaultsAndItems();
+      return true;
+    } catch (_) {
+      return false;
     }
   }
 

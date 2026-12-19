@@ -40,6 +40,7 @@
             mainProgram = "chute";
           };
         };
+        desktop = (import ./nix/desktop.nix { inherit pkgs; }).package;
       });
 
       checks = each (pkgs: {
@@ -84,6 +85,7 @@
               pkgs.wl-clipboard
             ];
           };
+          desktop = (import ./nix/desktop.nix { inherit pkgs; }).shell;
         }
         // nixpkgs.lib.optionalAttrs (system == "x86_64-linux" || system == "aarch64-darwin") {
           android =
