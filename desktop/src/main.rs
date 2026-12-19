@@ -44,6 +44,16 @@ pub struct Ui {
     pub drive_nodes: Vec<DriveNode>,
     pub shared_spaces: Vec<SharedSpaceInfo>,
 
+    pub history_target: Option<(String, String)>,
+    pub history_current: Option<DriveNode>,
+    pub history_versions: Vec<chute::DriveVersion>,
+    pub history_diff: Option<chute::DriveDiffResult>,
+    pub rewind_open: bool,
+    pub snapshot_name_input: TextEdit,
+    pub snapshots: Vec<chute::DriveSnapshot>,
+    pub timeline: Vec<chute::TimelinePoint>,
+    pub rewind_preview: Option<chute::RewindResult>,
+
     pub vault: Option<UnlockedVault>,
     pub vault_master_input: TextEdit,
     pub vault_search: TextEdit,
@@ -97,6 +107,15 @@ impl Ui {
             drive_search: TextEdit::new(""),
             drive_nodes: Vec::new(),
             shared_spaces: Vec::new(),
+            history_target: None,
+            history_current: None,
+            history_versions: Vec::new(),
+            history_diff: None,
+            rewind_open: false,
+            snapshot_name_input: TextEdit::new(""),
+            snapshots: Vec::new(),
+            timeline: Vec::new(),
+            rewind_preview: None,
             vault: None,
             vault_master_input: TextEdit::new(""),
             vault_search: TextEdit::new(""),
@@ -284,6 +303,49 @@ impl Ui {
         });
     }
 
+    pub fn open_history(&mut self, space: String, path: String) {
+        self.rewind_open = false;
+        self.rewind_preview = None;
+        self.history_target = Some((space.clone(), path.clone()));
+        self.history_current = None;
+        self.history_versions.clear();
+        self.history_diff = None;
+        self.backend.fetch_versions(space, path);
+    }
+
+    pub fn close_history(&mut self) {
+        self.history_target = None;
+        self.history_current = None;
+        self.history_versions.clear();
+        self.history_diff = None;
+    }
+
+    pub fn toggle_rewind(&mut self) {
+        if self.rewind_open {
+            self.rewind_open = false;
+            self.rewind_preview = None;
+        } else {
+            self.close_history();
+            self.rewind_open = true;
+            self.rewind_preview = None;
+            self.backend
+                .fetch_snapshots(self.active_drive_space.clone(), self.drive_prefix.clone());
+        }
+    }
+
+    pub fn submit_snapshot(&mut self) {
+        let name = self.snapshot_name_input.text.trim().to_owned();
+        if name.is_empty() {
+            return;
+        }
+        self.snapshot_name_input = TextEdit::new("");
+        self.backend.create_snapshot(
+            self.active_drive_space.clone(),
+            self.drive_prefix.clone(),
+            name,
+        );
+    }
+
     pub fn pick_and_upload_drive(&self) {
         let backend = self.backend.clone();
         let space = self.active_drive_space.clone();
@@ -395,6 +457,40 @@ fn poll(ui: &mut Ui, clock: f64, tx: &mut Tx) -> bool {
                 ui.sync_folders = folders;
                 ui.set_toast(message);
             }
+            Update::VersionsLoaded { space, path, res } => {
+                if ui.history_target.as_ref() == Some(&(space, path)) {
+                    match res {
+                        Ok((cur, vers)) => {
+                            ui.history_current = cur;
+                            ui.history_versions = vers;
+                        }
+                        Err(e) => ui.set_error(format!("History error: {e}")),
+                    }
+                }
+            }
+            Update::DiffLoaded(res) => match res {
+                Ok(d) => ui.history_diff = Some(d),
+                Err(e) => ui.set_error(format!("Diff error: {e}")),
+            },
+            Update::SnapshotsLoaded { space, res } => {
+                if space == ui.active_drive_space {
+                    match res {
+                        Ok((snaps, tl)) => {
+                            ui.snapshots = snaps;
+                            ui.timeline = tl;
+                        }
+                        Err(e) => ui.set_error(format!("Snapshots error: {e}")),
+                    }
+                }
+            }
+            Update::RewindPreview(res) => match res {
+                Ok(r) => ui.rewind_preview = Some(r),
+                Err(e) if e.is_empty() => {
+                    ui.rewind_preview = None;
+                    ui.rewind_open = false;
+                }
+                Err(e) => ui.set_error(format!("Rewind error: {e}")),
+            },
             Update::Toast(m) => ui.set_toast(m),
             Update::Error(e) => ui.set_error(e),
         }

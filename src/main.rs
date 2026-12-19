@@ -151,6 +151,53 @@ enum Command {
         #[arg(long)]
         permanent: bool,
     },
+    /// Show saved version history for a file (`chute history sync:notes.md`)
+    History {
+        /// File spec: `sync:path` or `crate:path`
+        target: String,
+        /// Print raw JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Show unified text diff between a past revision and current (or two revisions)
+    Diff {
+        /// File spec: `sync:path` or `crate:path`
+        target: String,
+        /// Starting revision number from `chute history`
+        from_rev: i64,
+        /// Optional ending revision number (defaults to current live file)
+        to_rev: Option<i64>,
+    },
+    /// Restore a file from 30-day Trash or to a specific past revision (`--rev`)
+    Restore {
+        /// File spec: `sync:path` or `crate:path`
+        target: String,
+        /// Historical revision number to restore (omit to restore from Trash)
+        #[arg(long)]
+        rev: Option<i64>,
+    },
+    /// Manage instant named checkpoints (snapshots) protected from retention pruning
+    Snapshot {
+        #[command(subcommand)]
+        action: SnapshotCmd,
+    },
+    /// Point-in-time folder rewind (dry-run preview by default; pass --apply to execute)
+    Rewind {
+        /// Scope spec: `sync`, `sync:subfolder`, `crate`, or `crate:subfolder`
+        target: String,
+        /// Target revision number
+        #[arg(long)]
+        rev: Option<i64>,
+        /// Rewind to a named snapshot
+        #[arg(long)]
+        snapshot: Option<String>,
+        /// Rewind to this long ago (e.g. `30m`, `2h`, `7d`)
+        #[arg(long)]
+        before: Option<String>,
+        /// Apply the rewind (without --apply, only previews changes)
+        #[arg(long)]
+        apply: bool,
+    },
     /// Create a public share link (/s/<token>) for a file or folder
     Share {
         /// Target spec: `sync:path` or `crate:path`
@@ -210,6 +257,35 @@ enum Command {
     },
     /// Run the stdio MCP server (newline-delimited JSON-RPC 2.0)
     Mcp,
+}
+
+#[derive(Subcommand, Debug)]
+enum SnapshotCmd {
+    /// List named snapshots and recent timeline restore points
+    List {
+        /// Scope spec: `sync`, `sync:prefix`, or `crate` (defaults to `sync`)
+        #[arg(default_value = "sync")]
+        target: String,
+    },
+    /// Create an instant named checkpoint at the current revision
+    Create {
+        /// Snapshot name (e.g. `before-tax-edits`)
+        name: String,
+        /// Scope spec: `sync`, `sync:prefix`, or `crate` (defaults to `sync`)
+        #[arg(default_value = "sync")]
+        target: String,
+        /// Optional note describing this checkpoint
+        #[arg(long, default_value = "")]
+        note: String,
+    },
+    /// Delete a named snapshot by id
+    Rm {
+        /// Snapshot id
+        id: i64,
+        /// Space (defaults to `sync`)
+        #[arg(long, default_value = "sync")]
+        space: String,
+    },
 }
 
 #[derive(Subcommand, Debug)]
@@ -703,6 +779,224 @@ async fn main() -> Result<()> {
                 println!("permanently deleted {}:{}", space.as_str(), path);
             } else {
                 println!("moved {}:{} to Trash", space.as_str(), path);
+            }
+            Ok(())
+        }
+        Command::History { target, json } => {
+            let (space, path) = parse_spec(&target)?;
+            if path.is_empty() {
+                bail!("history requires a file path (e.g. sync:notes.md)");
+            }
+            let client = build_client(&config)?;
+            let (current, versions) = client.drive_versions(space, &path).await?;
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "current": current,
+                        "versions": versions
+                    }))?
+                );
+            } else {
+                if let Some(cur) = current {
+                    let status = if cur.deleted_at.is_some() {
+                        "deleted"
+                    } else {
+                        "current"
+                    };
+                    println!(
+                        "rev {:<6} {:>9}  {:<12}  {}  [{}]",
+                        cur.rev,
+                        format_bytes(cur.size),
+                        cur.updated_by,
+                        &cur.sha256[..cur.sha256.len().min(10)],
+                        status
+                    );
+                }
+                if versions.is_empty() {
+                    println!("(no prior versions)");
+                } else {
+                    for v in versions {
+                        println!(
+                            "rev {:<6} {:>9}  {:<12}  {}  ts={}",
+                            v.rev,
+                            format_bytes(v.size),
+                            v.updated_by,
+                            &v.sha256[..v.sha256.len().min(10)],
+                            v.updated_at
+                        );
+                    }
+                }
+            }
+            Ok(())
+        }
+        Command::Diff {
+            target,
+            from_rev,
+            to_rev,
+        } => {
+            let (space, path) = parse_spec(&target)?;
+            if path.is_empty() {
+                bail!("diff requires a file path");
+            }
+            let client = build_client(&config)?;
+            let d = client
+                .drive_version_diff(space, &path, from_rev, to_rev)
+                .await?;
+            if d.is_text {
+                if d.diff.is_empty() {
+                    println!(
+                        "no text differences between rev {} and rev {}",
+                        d.from_rev, d.to_rev
+                    );
+                } else {
+                    println!(
+                        "--- {} (rev {})\n+++ {} (rev {})  (+{} -{})",
+                        d.path, d.from_rev, d.path, d.to_rev, d.added, d.removed
+                    );
+                    print!("{}", d.diff);
+                }
+            } else {
+                println!(
+                    "binary or large file: rev {} ({}, {}) -> rev {} ({}, {})",
+                    d.from_rev,
+                    format_bytes(d.from_size),
+                    &d.from_sha256[..d.from_sha256.len().min(12)],
+                    d.to_rev,
+                    format_bytes(d.to_size),
+                    &d.to_sha256[..d.to_sha256.len().min(12)]
+                );
+            }
+            Ok(())
+        }
+        Command::Restore { target, rev } => {
+            let (space, path) = parse_spec(&target)?;
+            if path.is_empty() {
+                bail!("restore requires a file path");
+            }
+            let client = build_client(&config)?;
+            if let Some(r) = rev {
+                let node = client.drive_version_restore(space, &path, r).await?;
+                println!(
+                    "restored {} from rev {} -> live rev {}",
+                    node.path, r, node.rev
+                );
+            } else {
+                let ok = client.drive_restore_trash(space, &path).await?;
+                if ok {
+                    println!("restored {} from Trash", path);
+                } else {
+                    println!("not in Trash: {}", path);
+                }
+            }
+            Ok(())
+        }
+        Command::Snapshot { action } => {
+            let client = build_client(&config)?;
+            match action {
+                SnapshotCmd::List { target } => {
+                    let (space, prefix) = parse_spec(&target)?;
+                    let (latest_rev, snaps, timeline) = client
+                        .drive_list_snapshots(
+                            space,
+                            (!prefix.is_empty()).then_some(prefix.as_str()),
+                        )
+                        .await?;
+                    println!("latest rev: {latest_rev}");
+                    if snaps.is_empty() {
+                        println!("snapshots: (none)");
+                    } else {
+                        println!("snapshots:");
+                        for s in snaps {
+                            let scope = if s.prefix.is_empty() { "/" } else { &s.prefix };
+                            println!(
+                                "  #{:<4} rev {:<6} {:<24} scope={:<16} by={} {}",
+                                s.id, s.rev, s.name, scope, s.created_by, s.note
+                            );
+                        }
+                    }
+                    if !timeline.is_empty() {
+                        println!("recent timeline:");
+                        for pt in timeline.iter().take(10) {
+                            println!(
+                                "  rev {:<6} ts={}  {} file(s)  by={}  ({})",
+                                pt.rev,
+                                pt.updated_at,
+                                pt.paths_changed,
+                                pt.updated_by,
+                                pt.sample_path
+                            );
+                        }
+                    }
+                    Ok(())
+                }
+                SnapshotCmd::Create { name, target, note } => {
+                    let (space, prefix) = parse_spec(&target)?;
+                    let snap = client
+                        .drive_create_snapshot(space, &prefix, &name, &note)
+                        .await?;
+                    println!(
+                        "created snapshot #{} '{}' at rev {} (scope: /{})",
+                        snap.id, snap.name, snap.rev, snap.prefix
+                    );
+                    Ok(())
+                }
+                SnapshotCmd::Rm { id, space } => {
+                    let sp = Space::parse(&space)?;
+                    let ok = client.drive_delete_snapshot(sp, id).await?;
+                    println!("{}", if ok { "deleted" } else { "not found" });
+                    Ok(())
+                }
+            }
+        }
+        Command::Rewind {
+            target,
+            rev,
+            snapshot,
+            before,
+            apply,
+        } => {
+            let (space, prefix) = parse_spec(&target)?;
+            let client = build_client(&config)?;
+            let pfx_opt = (!prefix.is_empty()).then_some(prefix.as_str());
+            let (target_rev, target_ts) = if let Some(snap_name) = snapshot {
+                let (_, snaps, _) = client.drive_list_snapshots(space.clone(), pfx_opt).await?;
+                let found = snaps
+                    .into_iter()
+                    .find(|s| s.name == snap_name)
+                    .ok_or_else(|| anyhow::anyhow!("snapshot '{snap_name}' not found"))?;
+                (Some(found.rev), None)
+            } else if let Some(dur) = before {
+                let secs = parse_duration_secs(&dur)?;
+                (None, Some(unix_now().saturating_sub(secs)))
+            } else if let Some(r) = rev {
+                (Some(r), None)
+            } else {
+                bail!("rewind requires one of --rev, --snapshot, or --before");
+            };
+
+            let res = client
+                .drive_rewind(space, pfx_opt, target_rev, target_ts, !apply)
+                .await?;
+            let mode = if res.dry_run { "PREVIEW" } else { "APPLIED" };
+            println!(
+                "[{mode}] rewind {}:{} to rev {} -> restore={} recreate={} delete={}",
+                res.space,
+                if res.prefix.is_empty() {
+                    "/"
+                } else {
+                    &res.prefix
+                },
+                res.target_rev,
+                res.restored,
+                res.recreated,
+                res.deleted
+            );
+            for a in &res.actions {
+                println!("  {:>8}  {}", a.action, a.path);
+            }
+            if res.dry_run && !res.actions.is_empty() {
+                println!("pass --apply to execute this rewind (undoable via history)");
             }
             Ok(())
         }

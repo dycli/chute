@@ -4,13 +4,16 @@ use anyhow::{Context, Result, bail};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
 
 /// Fixed 4 MiB chunk size for content-addressed deduplication, resumable uploads,
 /// and Cloudflare-safe multi-GB transfers (<100 MiB per HTTP request).
 pub const CHUNK_SIZE: usize = 4 * 1024 * 1024;
 pub const TRASH_RETENTION_SECS: i64 = 30 * 24 * 3600;
+pub const VERSION_FULL_RETENTION_SECS: i64 = 30 * 24 * 3600;
+pub const VERSION_DAILY_RETENTION_SECS: i64 = 180 * 24 * 3600;
+pub const MAX_DIFF_BYTES: usize = 256 * 1024;
 const MAX_PATH_LEN: usize = 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -88,10 +91,74 @@ pub struct DriveVersion {
     pub path: String,
     pub rev: i64,
     pub size: u64,
+    #[serde(default)]
+    pub mime: String,
     pub sha256: String,
     pub chunk_hashes: Vec<String>,
     pub updated_at: i64,
     pub updated_by: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deleted_at: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DriveSnapshot {
+    pub id: i64,
+    pub space: String,
+    pub prefix: String,
+    pub rev: i64,
+    pub name: String,
+    pub note: String,
+    pub created_at: i64,
+    pub created_by: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TimelinePoint {
+    pub rev: i64,
+    pub updated_at: i64,
+    pub updated_by: String,
+    pub paths_changed: usize,
+    pub sample_path: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DriveDiffResult {
+    pub path: String,
+    pub from_rev: i64,
+    pub to_rev: i64,
+    pub is_text: bool,
+    pub from_size: u64,
+    pub to_size: u64,
+    pub from_sha256: String,
+    pub to_sha256: String,
+    pub added: usize,
+    pub removed: usize,
+    pub diff: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RewindAction {
+    pub path: String,
+    /// `"restore"` (overwrite existing), `"recreate"` (bring back deleted), or `"delete"` (soft-delete newer file).
+    pub action: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub from_rev: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub to_rev: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RewindResult {
+    pub space: String,
+    pub prefix: String,
+    pub target_rev: i64,
+    pub dry_run: bool,
+    pub applied_rev: i64,
+    pub restored: usize,
+    pub recreated: usize,
+    pub deleted: usize,
+    pub actions: Vec<RewindAction>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -199,12 +266,27 @@ pub fn init_drive_schema(conn: &Connection) -> Result<()> {
             path TEXT NOT NULL,
             rev INTEGER NOT NULL,
             size INTEGER NOT NULL,
+            mime TEXT NOT NULL DEFAULT 'application/octet-stream',
             sha256 TEXT NOT NULL,
             chunk_hashes TEXT NOT NULL,
             updated_at INTEGER NOT NULL,
-            updated_by TEXT NOT NULL
+            updated_by TEXT NOT NULL,
+            deleted_at INTEGER
         );
         CREATE INDEX IF NOT EXISTS idx_drive_versions_path ON drive_versions(space, path, rev DESC);
+        CREATE INDEX IF NOT EXISTS idx_drive_versions_rev ON drive_versions(space, rev DESC);
+
+        CREATE TABLE IF NOT EXISTS drive_snapshots (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            space TEXT NOT NULL,
+            prefix TEXT NOT NULL DEFAULT '',
+            rev INTEGER NOT NULL,
+            name TEXT NOT NULL,
+            note TEXT NOT NULL DEFAULT '',
+            created_at INTEGER NOT NULL,
+            created_by TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_drive_snapshots_space ON drive_snapshots(space, rev DESC);
 
         CREATE TABLE IF NOT EXISTS shares (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -242,6 +324,33 @@ pub fn init_drive_schema(conn: &Connection) -> Result<()> {
         ",
     )
     .context("initializing drive/share SQLite schema")?;
+
+    // Safe additive migrations for existing Chute databases.
+    let mut has_deleted_at = false;
+    let mut has_mime = false;
+    {
+        let mut stmt = conn.prepare("PRAGMA table_info(drive_versions)")?;
+        let cols = stmt.query_map([], |r| r.get::<_, String>(1))?;
+        for col in cols.flatten() {
+            if col == "deleted_at" {
+                has_deleted_at = true;
+            } else if col == "mime" {
+                has_mime = true;
+            }
+        }
+    }
+    if !has_deleted_at {
+        conn.execute(
+            "ALTER TABLE drive_versions ADD COLUMN deleted_at INTEGER",
+            [],
+        )?;
+    }
+    if !has_mime {
+        conn.execute(
+            "ALTER TABLE drive_versions ADD COLUMN mime TEXT NOT NULL DEFAULT 'application/octet-stream'",
+            [],
+        )?;
+    }
     Ok(())
 }
 
@@ -316,6 +425,302 @@ fn row_to_drive_node(r: &rusqlite::Row<'_>) -> rusqlite::Result<DriveNode> {
         updated_by: r.get(9)?,
         deleted_at: r.get(10)?,
     })
+}
+
+fn row_to_drive_version(r: &rusqlite::Row<'_>) -> rusqlite::Result<DriveVersion> {
+    let chunks_raw: String = r.get(7)?;
+    Ok(DriveVersion {
+        id: r.get(0)?,
+        space: r.get(1)?,
+        path: r.get(2)?,
+        rev: r.get(3)?,
+        size: r.get::<_, i64>(4)?.max(0) as u64,
+        mime: r.get(5)?,
+        sha256: r.get(6)?,
+        chunk_hashes: serde_json::from_str(&chunks_raw).unwrap_or_default(),
+        updated_at: r.get(8)?,
+        updated_by: r.get(9)?,
+        deleted_at: r.get(10)?,
+    })
+}
+
+fn archive_node_to_versions(tx: &rusqlite::Transaction<'_>, node: &DriveNode) -> Result<()> {
+    let exists: Option<i64> = tx
+        .query_row(
+            "SELECT 1 FROM drive_versions WHERE space = ?1 AND path = ?2 AND rev = ?3",
+            params![node.space, node.path, node.rev],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if exists.is_some() {
+        return Ok(());
+    }
+    let chunks_json = serde_json::to_string(&node.chunk_hashes)?;
+    tx.execute(
+        "INSERT INTO drive_versions(space, path, rev, size, mime, sha256, chunk_hashes, updated_at, updated_by, deleted_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+        params![
+            node.space,
+            node.path,
+            node.rev,
+            node.size as i64,
+            node.mime,
+            node.sha256,
+            chunks_json,
+            node.updated_at,
+            node.updated_by,
+            node.deleted_at
+        ],
+    )?;
+    Ok(())
+}
+
+fn ensure_parent_dirs_tx(
+    tx: &rusqlite::Transaction<'_>,
+    space: &Space,
+    norm_path: &str,
+    now: i64,
+    device: &str,
+) -> Result<()> {
+    let mut prefix = String::new();
+    let segments: Vec<&str> = norm_path.split('/').collect();
+    for seg in &segments[..segments.len().saturating_sub(1)] {
+        if !prefix.is_empty() {
+            prefix.push('/');
+        }
+        prefix.push_str(seg);
+        let parent_live: Option<i64> = tx
+            .query_row(
+                "SELECT rev FROM drive_nodes WHERE space = ?1 AND path = ?2 AND deleted_at IS NULL",
+                params![space.as_str(), prefix],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if parent_live.is_none() {
+            let dir_rev = next_rev(tx)?;
+            tx.execute(
+                "INSERT INTO drive_nodes(space, path, kind, size, mime, sha256, chunk_hashes, rev, updated_at, updated_by, deleted_at)
+                 VALUES (?1, ?2, 'dir', 0, 'inode/directory', '', '[]', ?3, ?4, ?5, NULL)
+                 ON CONFLICT(space, path) DO UPDATE SET
+                    kind='dir', size=0, mime='inode/directory', sha256='', chunk_hashes='[]',
+                    rev=excluded.rev, updated_at=excluded.updated_at, updated_by=excluded.updated_by, deleted_at=NULL",
+                params![space.as_str(), prefix, dir_rev, now, device],
+            )?;
+        }
+    }
+    Ok(())
+}
+
+fn path_matches_prefix(path: &str, prefix: &str) -> bool {
+    if prefix.is_empty() {
+        return true;
+    }
+    path == prefix
+        || path
+            .strip_prefix(prefix)
+            .is_some_and(|rest| rest.starts_with('/'))
+}
+
+/// Computes a unified line diff with `ctx` lines of surrounding context.
+/// Returns `(added_lines, removed_lines, unified_diff_text)`.
+pub fn unified_text_diff(old_text: &str, new_text: &str, ctx: usize) -> (usize, usize, String) {
+    let old_lines: Vec<&str> = old_text.lines().collect();
+    let new_lines: Vec<&str> = new_text.lines().collect();
+    let n = old_lines.len();
+    let m = new_lines.len();
+
+    // Guard memory on huge line counts: fall back to direct old/new hunk if >4000x4000 cells.
+    if n.saturating_mul(m) > 16_000_000 {
+        let mut out = format!("@@ -1,{n} +1,{m} @@\n");
+        for l in &old_lines {
+            out.push('-');
+            out.push_str(l);
+            out.push('\n');
+        }
+        for l in &new_lines {
+            out.push('+');
+            out.push_str(l);
+            out.push('\n');
+        }
+        return (m, n, out);
+    }
+
+    // Standard LCS dynamic programming table (exact minimal edit script).
+    let mut dp = vec![vec![0u32; m + 1]; n + 1];
+    for i in (0..n).rev() {
+        for j in (0..m).rev() {
+            dp[i][j] = if old_lines[i] == new_lines[j] {
+                dp[i + 1][j + 1] + 1
+            } else {
+                dp[i + 1][j].max(dp[i][j + 1])
+            };
+        }
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Op {
+        Eq,
+        Del,
+        Add,
+    }
+    let mut ops: Vec<(Op, usize, usize, &str)> = Vec::with_capacity(n + m);
+    let (mut i, mut j) = (0usize, 0usize);
+    let (mut added, mut removed) = (0usize, 0usize);
+    while i < n && j < m {
+        if old_lines[i] == new_lines[j] {
+            ops.push((Op::Eq, i + 1, j + 1, old_lines[i]));
+            i += 1;
+            j += 1;
+        } else if dp[i + 1][j] >= dp[i][j + 1] {
+            ops.push((Op::Del, i + 1, j + 1, old_lines[i]));
+            removed += 1;
+            i += 1;
+        } else {
+            ops.push((Op::Add, i + 1, j + 1, new_lines[j]));
+            added += 1;
+            j += 1;
+        }
+    }
+    while i < n {
+        ops.push((Op::Del, i + 1, j + 1, old_lines[i]));
+        removed += 1;
+        i += 1;
+    }
+    while j < m {
+        ops.push((Op::Add, i + 1, j + 1, new_lines[j]));
+        added += 1;
+        j += 1;
+    }
+
+    if added == 0 && removed == 0 {
+        return (0, 0, String::new());
+    }
+
+    // Group changes into hunks with `ctx` lines of context.
+    let mut ranges: Vec<(usize, usize)> = Vec::new();
+    for (idx, (op, _, _, _)) in ops.iter().enumerate() {
+        if *op != Op::Eq {
+            let start = idx.saturating_sub(ctx);
+            let end = (idx + ctx + 1).min(ops.len());
+            if let Some(last) = ranges.last_mut()
+                && start <= last.1
+            {
+                last.1 = last.1.max(end);
+                continue;
+            }
+            ranges.push((start, end));
+        }
+    }
+
+    let mut out = String::new();
+    for (start, end) in ranges {
+        let slice = &ops[start..end];
+        let old_start = slice.first().map(|x| x.1).unwrap_or(1);
+        let new_start = slice.first().map(|x| x.2).unwrap_or(1);
+        let old_count = slice.iter().filter(|x| x.0 != Op::Add).count();
+        let new_count = slice.iter().filter(|x| x.0 != Op::Del).count();
+        out.push_str(&format!(
+            "@@ -{old_start},{old_count} +{new_start},{new_count} @@\n"
+        ));
+        for (op, _, _, line) in slice {
+            match op {
+                Op::Eq => out.push(' '),
+                Op::Del => out.push('-'),
+                Op::Add => out.push('+'),
+            }
+            out.push_str(line);
+            out.push('\n');
+        }
+    }
+    (added, removed, out)
+}
+
+/// Smart tiered version retention (Dropbox / Proton Drive style):
+/// - Never prunes versions pinned by any named `drive_snapshots` checkpoint.
+/// - Keeps every version from the last 30 days.
+/// - Keeps 1/day for versions 30-180 days old.
+/// - Keeps 1/month (up to 12) for versions older than 180 days.
+fn prune_drive_versions_tx(tx: &rusqlite::Transaction<'_>, now: i64) -> Result<usize> {
+    let mut snapshots: Vec<(String, String, i64)> = Vec::new();
+    {
+        let mut stmt = tx.prepare("SELECT space, prefix, rev FROM drive_snapshots")?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, i64>(2)?,
+            ))
+        })?;
+        for r in rows {
+            snapshots.push(r?);
+        }
+    }
+
+    // Load all archived versions grouped by (space, path).
+    type VersionEntry = (i64, i64, i64);
+    let mut by_file: HashMap<(String, String), Vec<VersionEntry>> = HashMap::new();
+    {
+        let mut stmt = tx.prepare(
+            "SELECT id, space, path, rev, updated_at FROM drive_versions ORDER BY rev DESC",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, i64>(3)?,
+                r.get::<_, i64>(4)?,
+            ))
+        })?;
+        for r in rows {
+            let (id, space, path, rev, ts) = r?;
+            by_file
+                .entry((space, path))
+                .or_default()
+                .push((id, rev, ts));
+        }
+    }
+
+    let full_cutoff = now - VERSION_FULL_RETENTION_SECS;
+    let daily_cutoff = now - VERSION_DAILY_RETENTION_SECS;
+    let mut to_delete: Vec<i64> = Vec::new();
+
+    for ((space, path), versions) in &by_file {
+        // Determine version IDs pinned by any snapshot covering (space, path).
+        let mut pinned: HashSet<i64> = HashSet::new();
+        for (s_space, s_prefix, s_rev) in &snapshots {
+            if s_space == space
+                && path_matches_prefix(path, s_prefix)
+                && let Some((id, _, _)) = versions.iter().find(|(_, rev, _)| rev <= s_rev)
+            {
+                pinned.insert(*id);
+            }
+        }
+
+        let mut kept_days: HashSet<i64> = HashSet::new();
+        let mut kept_months: HashSet<i64> = HashSet::new();
+        for (id, _rev, ts) in versions {
+            if pinned.contains(id) || *ts >= full_cutoff {
+                continue;
+            }
+            if *ts >= daily_cutoff {
+                let day = ts.div_euclid(86_400);
+                if !kept_days.insert(day) {
+                    to_delete.push(*id);
+                }
+            } else {
+                let month = ts.div_euclid(30 * 86_400);
+                if kept_months.len() >= 12 || !kept_months.insert(month) {
+                    to_delete.push(*id);
+                }
+            }
+        }
+    }
+
+    for id in &to_delete {
+        tx.execute("DELETE FROM drive_versions WHERE id = ?1", [id])?;
+    }
+    Ok(to_delete.len())
 }
 
 fn row_to_share(r: &rusqlite::Row<'_>) -> rusqlite::Result<ShareRecord> {
@@ -640,27 +1045,12 @@ impl Store {
             return Ok(CommitOutcome::Conflict(cur.clone()));
         }
 
-        // Archive previous live file version if content changed.
+        // Archive previous file state (live overwrite OR prior deleted tombstone) for history & rewind.
         if let Some(cur) = &existing
-            && cur.deleted_at.is_none()
             && cur.kind == "file"
-            && (cur.sha256 != resolved_sha256 || cur.size != input.size)
+            && (cur.deleted_at.is_some() || cur.sha256 != resolved_sha256 || cur.size != input.size)
         {
-            let cur_chunks_json = serde_json::to_string(&cur.chunk_hashes)?;
-            tx.execute(
-                "INSERT INTO drive_versions(space, path, rev, size, sha256, chunk_hashes, updated_at, updated_by)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-                params![
-                    cur.space,
-                    cur.path,
-                    cur.rev,
-                    cur.size as i64,
-                    cur.sha256,
-                    cur_chunks_json,
-                    cur.updated_at,
-                    cur.updated_by
-                ],
-            )?;
+            archive_node_to_versions(&tx, cur)?;
         }
 
         // Auto-create missing parent directories.
@@ -911,6 +1301,10 @@ impl Store {
                 format!("{dst}{suffix}")
             };
 
+            // Archive old location before soft-deleting so Rewind can recover pre-move state.
+            if node.kind == "file" {
+                archive_node_to_versions(&tx, &node)?;
+            }
             // Mark old location as soft-deleted tombstone so synced clients remove old local path!
             let del_rev = next_rev(&tx)?;
             tx.execute(
@@ -918,6 +1312,21 @@ impl Store {
                  WHERE space = ?4 AND path = ?5",
                 params![now, del_rev, device, from_space.as_str(), node.path],
             )?;
+
+            // If destination already exists as a file, archive it before overwriting.
+            let dest_existing: Option<DriveNode> = tx
+                .query_row(
+                    "SELECT space, path, kind, size, mime, sha256, chunk_hashes, rev, updated_at, updated_by, deleted_at
+                     FROM drive_nodes WHERE space = ?1 AND path = ?2",
+                    params![to_space.as_str(), new_path],
+                    row_to_drive_node,
+                )
+                .optional()?;
+            if let Some(prev_dest) = &dest_existing
+                && prev_dest.kind == "file"
+            {
+                archive_node_to_versions(&tx, prev_dest)?;
+            }
 
             // Insert/update at new location with fresh monotonic revision.
             let new_rev = next_rev(&tx)?;
@@ -1007,12 +1416,25 @@ impl Store {
                     params![space.as_str(), p],
                 )?;
             } else {
-                let rev = next_rev(&tx)?;
-                tx.execute(
-                    "UPDATE drive_nodes SET deleted_at = ?1, rev = ?2, updated_at = ?1, updated_by = ?3
-                     WHERE space = ?4 AND path = ?5 AND deleted_at IS NULL",
-                    params![now, rev, device, space.as_str(), p],
-                )?;
+                let live_node: Option<DriveNode> = tx
+                    .query_row(
+                        "SELECT space, path, kind, size, mime, sha256, chunk_hashes, rev, updated_at, updated_by, deleted_at
+                         FROM drive_nodes WHERE space = ?1 AND path = ?2 AND deleted_at IS NULL",
+                        params![space.as_str(), p],
+                        row_to_drive_node,
+                    )
+                    .optional()?;
+                if let Some(node) = &live_node {
+                    if node.kind == "file" {
+                        archive_node_to_versions(&tx, node)?;
+                    }
+                    let rev = next_rev(&tx)?;
+                    tx.execute(
+                        "UPDATE drive_nodes SET deleted_at = ?1, rev = ?2, updated_at = ?1, updated_by = ?3
+                         WHERE space = ?4 AND path = ?5 AND deleted_at IS NULL",
+                        params![now, rev, device, space.as_str(), p],
+                    )?;
+                }
             }
         }
         tx.commit()?;
@@ -1024,16 +1446,20 @@ impl Store {
         let now = unix_now();
         let mut conn = self.conn().lock().expect("store mutex poisoned");
         let tx = conn.transaction()?;
-        let exists: Option<i64> = tx
+        let existing: Option<DriveNode> = tx
             .query_row(
-                "SELECT rev FROM drive_nodes WHERE space = ?1 AND path = ?2 AND deleted_at IS NOT NULL",
+                "SELECT space, path, kind, size, mime, sha256, chunk_hashes, rev, updated_at, updated_by, deleted_at
+                 FROM drive_nodes WHERE space = ?1 AND path = ?2 AND deleted_at IS NOT NULL",
                 params![space.as_str(), norm],
-                |r| r.get(0),
+                row_to_drive_node,
             )
             .optional()?;
-        if exists.is_none() {
+        let Some(prev) = existing else {
             tx.commit()?;
             return Ok(false);
+        };
+        if prev.kind == "file" {
+            archive_node_to_versions(&tx, &prev)?;
         }
         let rev = next_rev(&tx)?;
         tx.execute(
@@ -1049,28 +1475,651 @@ impl Store {
         let norm = normalize_drive_path(path)?;
         let conn = self.conn().lock().expect("store mutex poisoned");
         let mut stmt = conn.prepare(
-            "SELECT id, space, path, rev, size, sha256, chunk_hashes, updated_at, updated_by
-             FROM drive_versions WHERE space = ?1 AND path = ?2 ORDER BY rev DESC LIMIT 30",
+            "SELECT id, space, path, rev, size, mime, sha256, chunk_hashes, updated_at, updated_by, deleted_at
+             FROM drive_versions
+             WHERE space = ?1 AND path = ?2 AND deleted_at IS NULL
+             ORDER BY rev DESC LIMIT 100",
         )?;
-        let rows = stmt.query_map(params![space.as_str(), norm], |r| {
-            let chunks_raw: String = r.get(6)?;
-            Ok(DriveVersion {
-                id: r.get(0)?,
-                space: r.get(1)?,
-                path: r.get(2)?,
-                rev: r.get(3)?,
-                size: r.get::<_, i64>(4)?.max(0) as u64,
-                sha256: r.get(5)?,
-                chunk_hashes: serde_json::from_str(&chunks_raw).unwrap_or_default(),
-                updated_at: r.get(7)?,
-                updated_by: r.get(8)?,
-            })
-        })?;
+        let rows = stmt.query_map(params![space.as_str(), norm], row_to_drive_version)?;
         let mut out = Vec::new();
         for r in rows {
             out.push(r?);
         }
         Ok(out)
+    }
+
+    /// Looks up a specific revision of `path` (checking both current `drive_nodes` and archived `drive_versions`).
+    pub fn get_drive_version(
+        &self,
+        space: Space,
+        path: &str,
+        rev: i64,
+    ) -> Result<Option<DriveVersion>> {
+        let norm = normalize_drive_path(path)?;
+        let conn = self.conn().lock().expect("store mutex poisoned");
+        let live: Option<DriveNode> = conn
+            .query_row(
+                "SELECT space, path, kind, size, mime, sha256, chunk_hashes, rev, updated_at, updated_by, deleted_at
+                 FROM drive_nodes WHERE space = ?1 AND path = ?2 AND rev = ?3 AND kind = 'file'",
+                params![space.as_str(), norm, rev],
+                row_to_drive_node,
+            )
+            .optional()?;
+        if let Some(n) = live
+            && n.deleted_at.is_none()
+        {
+            return Ok(Some(DriveVersion {
+                id: 0,
+                space: n.space,
+                path: n.path,
+                rev: n.rev,
+                size: n.size,
+                mime: n.mime,
+                sha256: n.sha256,
+                chunk_hashes: n.chunk_hashes,
+                updated_at: n.updated_at,
+                updated_by: n.updated_by,
+                deleted_at: None,
+            }));
+        }
+        conn.query_row(
+            "SELECT id, space, path, rev, size, mime, sha256, chunk_hashes, updated_at, updated_by, deleted_at
+             FROM drive_versions
+             WHERE space = ?1 AND path = ?2 AND rev = ?3 AND deleted_at IS NULL
+             ORDER BY id DESC LIMIT 1",
+            params![space.as_str(), norm, rev],
+            row_to_drive_version,
+        )
+        .optional()
+        .map_err(Into::into)
+    }
+
+    /// Restores a file to a specific historical revision `target_rev`.
+    /// Non-destructive: archives the current live file first so the restore itself is undoable.
+    pub fn restore_drive_version(
+        &self,
+        space: Space,
+        path: &str,
+        target_rev: i64,
+        device: &str,
+    ) -> Result<DriveNode> {
+        let norm = normalize_drive_path(path)?;
+        let Some(ver) = self.get_drive_version(space.clone(), &norm, target_rev)? else {
+            bail!("revision {target_rev} not found for '{norm}'");
+        };
+        let now = unix_now();
+        let mut conn = self.conn().lock().expect("store mutex poisoned");
+        let tx = conn.transaction()?;
+
+        for h in &ver.chunk_hashes {
+            let exists: Option<i64> = tx
+                .query_row("SELECT 1 FROM chunks WHERE sha256 = ?1", [h], |r| r.get(0))
+                .optional()?;
+            if exists.is_none() {
+                bail!("missing chunk {h} for revision {target_rev}");
+            }
+        }
+
+        let existing: Option<DriveNode> = tx
+            .query_row(
+                "SELECT space, path, kind, size, mime, sha256, chunk_hashes, rev, updated_at, updated_by, deleted_at
+                 FROM drive_nodes WHERE space = ?1 AND path = ?2",
+                params![space.as_str(), norm],
+                row_to_drive_node,
+            )
+            .optional()?;
+        if let Some(cur) = &existing
+            && cur.kind == "file"
+        {
+            archive_node_to_versions(&tx, cur)?;
+        }
+
+        ensure_parent_dirs_tx(&tx, &space, &norm, now, device)?;
+        let new_rev = next_rev(&tx)?;
+        let mime = if ver.mime.is_empty() {
+            mime_guess::from_path(&norm)
+                .first_or_octet_stream()
+                .essence_str()
+                .to_owned()
+        } else {
+            ver.mime.clone()
+        };
+        let chunks_json = serde_json::to_string(&ver.chunk_hashes)?;
+        tx.execute(
+            "INSERT INTO drive_nodes(space, path, kind, size, mime, sha256, chunk_hashes, rev, updated_at, updated_by, deleted_at)
+             VALUES (?1, ?2, 'file', ?3, ?4, ?5, ?6, ?7, ?8, ?9, NULL)
+             ON CONFLICT(space, path) DO UPDATE SET
+                kind='file', size=excluded.size, mime=excluded.mime,
+                sha256=excluded.sha256, chunk_hashes=excluded.chunk_hashes,
+                rev=excluded.rev, updated_at=excluded.updated_at,
+                updated_by=excluded.updated_by, deleted_at=NULL",
+            params![
+                space.as_str(),
+                norm,
+                ver.size as i64,
+                mime,
+                ver.sha256,
+                chunks_json,
+                new_rev,
+                now,
+                device
+            ],
+        )?;
+        tx.commit()?;
+
+        Ok(DriveNode {
+            space: space.as_str().to_owned(),
+            path: norm,
+            kind: "file".to_owned(),
+            size: ver.size,
+            mime,
+            sha256: ver.sha256,
+            chunk_hashes: ver.chunk_hashes,
+            rev: new_rev,
+            updated_at: now,
+            updated_by: device.to_owned(),
+            deleted_at: None,
+        })
+    }
+
+    /// Reads and decrypts a version's bytes up to `max_bytes` (returns `None` if version missing
+    /// or `Ok(Some((ver, None)))` if larger than `max_bytes`).
+    pub fn read_drive_version_bytes(
+        &self,
+        space: Space,
+        path: &str,
+        rev: i64,
+        max_bytes: usize,
+    ) -> Result<Option<(DriveVersion, Option<Vec<u8>>)>> {
+        let Some(ver) = self.get_drive_version(space, path, rev)? else {
+            return Ok(None);
+        };
+        if ver.size as usize > max_bytes {
+            return Ok(Some((ver, None)));
+        }
+        let mut buf = Vec::with_capacity(ver.size as usize);
+        for h in &ver.chunk_hashes {
+            let Some(chunk) = self.get_chunk(h)? else {
+                bail!("missing chunk {h}");
+            };
+            if buf.len().saturating_add(chunk.len()) > max_bytes {
+                return Ok(Some((ver, None)));
+            }
+            buf.extend_from_slice(&chunk);
+        }
+        Ok(Some((ver, Some(buf))))
+    }
+
+    /// Computes a unified line diff between `from_rev` and `to_rev` (or the current live file when `to_rev` is `None`).
+    pub fn diff_drive_versions(
+        &self,
+        space: Space,
+        path: &str,
+        from_rev: i64,
+        to_rev: Option<i64>,
+    ) -> Result<DriveDiffResult> {
+        let norm = normalize_drive_path(path)?;
+        let resolved_to = match to_rev {
+            Some(r) => r,
+            None => self
+                .get_drive_node(space.clone(), &norm, false)?
+                .map(|n| n.rev)
+                .ok_or_else(|| anyhow::anyhow!("file '{norm}' not found"))?,
+        };
+        let (from_ver, from_bytes) = self
+            .read_drive_version_bytes(space.clone(), &norm, from_rev, MAX_DIFF_BYTES)?
+            .ok_or_else(|| anyhow::anyhow!("revision {from_rev} not found for '{norm}'"))?;
+        let (to_ver, to_bytes) = self
+            .read_drive_version_bytes(space, &norm, resolved_to, MAX_DIFF_BYTES)?
+            .ok_or_else(|| anyhow::anyhow!("revision {resolved_to} not found for '{norm}'"))?;
+
+        let (is_text, added, removed, diff) = match (from_bytes, to_bytes) {
+            (Some(fb), Some(tb)) => {
+                if !fb.contains(&0)
+                    && !tb.contains(&0)
+                    && let (Ok(old_s), Ok(new_s)) =
+                        (std::str::from_utf8(&fb), std::str::from_utf8(&tb))
+                {
+                    let (a, r, d) = unified_text_diff(old_s, new_s, 3);
+                    (true, a, r, d)
+                } else {
+                    (false, 0, 0, String::new())
+                }
+            }
+            _ => (false, 0, 0, String::new()),
+        };
+
+        Ok(DriveDiffResult {
+            path: norm,
+            from_rev,
+            to_rev: resolved_to,
+            is_text,
+            from_size: from_ver.size,
+            to_size: to_ver.size,
+            from_sha256: from_ver.sha256,
+            to_sha256: to_ver.sha256,
+            added,
+            removed,
+            diff,
+        })
+    }
+
+    /// Creates an instant O(1) named checkpoint pinning the current revision of `space`/`prefix`.
+    pub fn create_drive_snapshot(
+        &self,
+        space: Space,
+        prefix: &str,
+        name: &str,
+        note: &str,
+        device: &str,
+    ) -> Result<DriveSnapshot> {
+        let clean_name = name.trim();
+        if clean_name.is_empty() {
+            bail!("snapshot name cannot be empty");
+        }
+        let clean_prefix = if prefix.trim().is_empty() {
+            String::new()
+        } else {
+            normalize_drive_path(prefix)?
+        };
+        let now = unix_now();
+        let mut conn = self.conn().lock().expect("store mutex poisoned");
+        let tx = conn.transaction()?;
+        let rev: i64 = tx.query_row(
+            "SELECT value FROM drive_meta WHERE key = 'latest_rev'",
+            [],
+            |r| r.get(0),
+        )?;
+        tx.execute(
+            "INSERT INTO drive_snapshots(space, prefix, rev, name, note, created_at, created_by)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![
+                space.as_str(),
+                clean_prefix,
+                rev,
+                clean_name,
+                note.trim(),
+                now,
+                device
+            ],
+        )?;
+        let id = tx.last_insert_rowid();
+        tx.commit()?;
+        Ok(DriveSnapshot {
+            id,
+            space: space.as_str().to_owned(),
+            prefix: clean_prefix,
+            rev,
+            name: clean_name.to_owned(),
+            note: note.trim().to_owned(),
+            created_at: now,
+            created_by: device.to_owned(),
+        })
+    }
+
+    pub fn list_drive_snapshots(
+        &self,
+        space: Space,
+        prefix: Option<&str>,
+    ) -> Result<Vec<DriveSnapshot>> {
+        let norm_prefix = match prefix.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(p) => Some(normalize_drive_path(p)?),
+            None => None,
+        };
+        let conn = self.conn().lock().expect("store mutex poisoned");
+        let mut stmt = conn.prepare(
+            "SELECT id, space, prefix, rev, name, note, created_at, created_by
+             FROM drive_snapshots WHERE space = ?1 ORDER BY rev DESC, id DESC LIMIT 100",
+        )?;
+        let rows = stmt.query_map([space.as_str()], |r| {
+            Ok(DriveSnapshot {
+                id: r.get(0)?,
+                space: r.get(1)?,
+                prefix: r.get(2)?,
+                rev: r.get(3)?,
+                name: r.get(4)?,
+                note: r.get(5)?,
+                created_at: r.get(6)?,
+                created_by: r.get(7)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            let s = r?;
+            if let Some(ref pfx) = norm_prefix
+                && !s.prefix.is_empty()
+                && s.prefix != *pfx
+                && !pfx.starts_with(&format!("{}/", s.prefix))
+            {
+                continue;
+            }
+            out.push(s);
+        }
+        Ok(out)
+    }
+
+    pub fn delete_drive_snapshot(&self, space: Space, id: i64) -> Result<bool> {
+        let conn = self.conn().lock().expect("store mutex poisoned");
+        let changed = conn.execute(
+            "DELETE FROM drive_snapshots WHERE space = ?1 AND id = ?2",
+            params![space.as_str(), id],
+        )?;
+        Ok(changed > 0)
+    }
+
+    /// Lists recent timeline activity points (grouped by timestamp) for clickable folder rewind.
+    pub fn list_drive_timeline(
+        &self,
+        space: Space,
+        prefix: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<TimelinePoint>> {
+        let norm_prefix = match prefix.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(p) => normalize_drive_path(p)?,
+            None => String::new(),
+        };
+        let conn = self.conn().lock().expect("store mutex poisoned");
+        let mut stmt = conn.prepare(
+            "SELECT rev, path, updated_at, updated_by FROM drive_nodes WHERE space = ?1 AND kind = 'file'
+             UNION ALL
+             SELECT rev, path, updated_at, updated_by FROM drive_versions WHERE space = ?1
+             ORDER BY rev DESC LIMIT 500",
+        )?;
+        let rows = stmt.query_map([space.as_str()], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, i64>(2)?,
+                r.get::<_, String>(3)?,
+            ))
+        })?;
+        let mut grouped: BTreeMap<i64, TimelinePoint> = BTreeMap::new();
+        for row in rows {
+            let (rev, path, ts, by) = row?;
+            if !path_matches_prefix(&path, &norm_prefix) {
+                continue;
+            }
+            // Group bursts within 5-second windows so batch saves appear as one clean restore point.
+            let bucket = ts / 5;
+            grouped
+                .entry(bucket)
+                .and_modify(|pt| {
+                    if rev > pt.rev {
+                        pt.rev = rev;
+                        pt.updated_at = ts;
+                        pt.updated_by = by.clone();
+                    }
+                    pt.paths_changed += 1;
+                })
+                .or_insert_with(|| TimelinePoint {
+                    rev,
+                    updated_at: ts,
+                    updated_by: by,
+                    paths_changed: 1,
+                    sample_path: path,
+                });
+        }
+        let mut points: Vec<TimelinePoint> = grouped.into_values().collect();
+        points.sort_by_key(|a| std::cmp::Reverse(a.rev));
+        points.truncate(limit.clamp(1, 100));
+        Ok(points)
+    }
+
+    /// Reconstructs and optionally applies the exact tree state of `space`/`prefix` at `target_rev`
+    /// (or `target_ts`). Non-destructive: archives current states before mutating so even a rewind
+    /// can be undone.
+    pub fn rewind_drive(
+        &self,
+        space: Space,
+        prefix: Option<&str>,
+        target_rev: Option<i64>,
+        target_ts: Option<i64>,
+        dry_run: bool,
+        device: &str,
+    ) -> Result<RewindResult> {
+        let norm_prefix = match prefix.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(p) => normalize_drive_path(p)?,
+            None => String::new(),
+        };
+        let now = unix_now();
+        let mut conn = self.conn().lock().expect("store mutex poisoned");
+        let tx = conn.transaction()?;
+
+        let resolved_rev = match (target_rev, target_ts) {
+            (Some(r), _) => r,
+            (None, Some(ts)) => tx.query_row(
+                "SELECT COALESCE(MAX(rev), 0) FROM (
+                         SELECT rev FROM drive_nodes WHERE space = ?1 AND updated_at <= ?2
+                         UNION ALL
+                         SELECT rev FROM drive_versions WHERE space = ?1 AND updated_at <= ?2
+                     )",
+                params![space.as_str(), ts],
+                |r| r.get::<_, i64>(0),
+            )?,
+            (None, None) => bail!("must provide either target_rev or target_ts"),
+        };
+
+        // Load all current file nodes under (space, prefix).
+        let mut current_map: HashMap<String, DriveNode> = HashMap::new();
+        {
+            let mut stmt = tx.prepare(
+                "SELECT space, path, kind, size, mime, sha256, chunk_hashes, rev, updated_at, updated_by, deleted_at
+                 FROM drive_nodes WHERE space = ?1 AND kind = 'file'",
+            )?;
+            let rows = stmt.query_map([space.as_str()], row_to_drive_node)?;
+            for r in rows {
+                let n = r?;
+                if path_matches_prefix(&n.path, &norm_prefix) {
+                    current_map.insert(n.path.clone(), n);
+                }
+            }
+        }
+
+        // Compute target state at `resolved_rev` for every file path under (space, prefix).
+        #[derive(Clone)]
+        struct HistState {
+            rev: i64,
+            size: u64,
+            mime: String,
+            sha256: String,
+            chunk_hashes: Vec<String>,
+            deleted_at: Option<i64>,
+        }
+        let mut target_map: HashMap<String, HistState> = HashMap::new();
+        for (p, n) in &current_map {
+            if n.rev <= resolved_rev {
+                target_map.insert(
+                    p.clone(),
+                    HistState {
+                        rev: n.rev,
+                        size: n.size,
+                        mime: n.mime.clone(),
+                        sha256: n.sha256.clone(),
+                        chunk_hashes: n.chunk_hashes.clone(),
+                        deleted_at: n.deleted_at,
+                    },
+                );
+            }
+        }
+        {
+            let mut stmt = tx.prepare(
+                "SELECT id, space, path, rev, size, mime, sha256, chunk_hashes, updated_at, updated_by, deleted_at
+                 FROM drive_versions WHERE space = ?1 AND rev <= ?2 ORDER BY rev ASC",
+            )?;
+            let rows =
+                stmt.query_map(params![space.as_str(), resolved_rev], row_to_drive_version)?;
+            for r in rows {
+                let v = r?;
+                if !path_matches_prefix(&v.path, &norm_prefix) {
+                    continue;
+                }
+                let replace = target_map.get(&v.path).is_none_or(|cur| v.rev >= cur.rev);
+                if replace {
+                    target_map.insert(
+                        v.path,
+                        HistState {
+                            rev: v.rev,
+                            size: v.size,
+                            mime: v.mime,
+                            sha256: v.sha256,
+                            chunk_hashes: v.chunk_hashes,
+                            deleted_at: v.deleted_at,
+                        },
+                    );
+                }
+            }
+        }
+
+        let mut all_paths: Vec<String> = current_map
+            .keys()
+            .chain(target_map.keys())
+            .cloned()
+            .collect::<HashSet<_>>()
+            .into_iter()
+            .collect();
+        all_paths.sort();
+
+        let mut actions = Vec::new();
+        let mut restored = 0usize;
+        let mut recreated = 0usize;
+        let mut deleted = 0usize;
+
+        for p in all_paths {
+            let cur = current_map.get(&p);
+            let cur_live = cur.filter(|n| n.deleted_at.is_none());
+            let tgt = target_map.get(&p);
+            let tgt_live = tgt.filter(|s| s.deleted_at.is_none());
+
+            match (cur_live, tgt_live) {
+                (None, None) => {}
+                (Some(c), Some(t)) if c.sha256 == t.sha256 && c.size == t.size => {}
+                (Some(c), Some(t)) => {
+                    actions.push(RewindAction {
+                        path: p.clone(),
+                        action: "restore".to_owned(),
+                        from_rev: Some(c.rev),
+                        to_rev: Some(t.rev),
+                    });
+                    restored += 1;
+                    if !dry_run {
+                        for h in &t.chunk_hashes {
+                            let ok: Option<i64> = tx
+                                .query_row("SELECT 1 FROM chunks WHERE sha256 = ?1", [h], |r| {
+                                    r.get(0)
+                                })
+                                .optional()?;
+                            if ok.is_none() {
+                                bail!("cannot rewind '{p}': chunk {h} was already pruned");
+                            }
+                        }
+                        archive_node_to_versions(&tx, c)?;
+                        let new_rev = next_rev(&tx)?;
+                        let chunks_json = serde_json::to_string(&t.chunk_hashes)?;
+                        tx.execute(
+                            "UPDATE drive_nodes SET size=?1, mime=?2, sha256=?3, chunk_hashes=?4, rev=?5, updated_at=?6, updated_by=?7, deleted_at=NULL
+                             WHERE space=?8 AND path=?9",
+                            params![
+                                t.size as i64,
+                                t.mime,
+                                t.sha256,
+                                chunks_json,
+                                new_rev,
+                                now,
+                                device,
+                                space.as_str(),
+                                p
+                            ],
+                        )?;
+                    }
+                }
+                (None, Some(t)) => {
+                    actions.push(RewindAction {
+                        path: p.clone(),
+                        action: "recreate".to_owned(),
+                        from_rev: cur.map(|c| c.rev),
+                        to_rev: Some(t.rev),
+                    });
+                    recreated += 1;
+                    if !dry_run {
+                        for h in &t.chunk_hashes {
+                            let ok: Option<i64> = tx
+                                .query_row("SELECT 1 FROM chunks WHERE sha256 = ?1", [h], |r| {
+                                    r.get(0)
+                                })
+                                .optional()?;
+                            if ok.is_none() {
+                                bail!("cannot rewind '{p}': chunk {h} was already pruned");
+                            }
+                        }
+                        if let Some(c) = cur {
+                            archive_node_to_versions(&tx, c)?;
+                        }
+                        ensure_parent_dirs_tx(&tx, &space, &p, now, device)?;
+                        let new_rev = next_rev(&tx)?;
+                        let chunks_json = serde_json::to_string(&t.chunk_hashes)?;
+                        tx.execute(
+                            "INSERT INTO drive_nodes(space, path, kind, size, mime, sha256, chunk_hashes, rev, updated_at, updated_by, deleted_at)
+                             VALUES (?1, ?2, 'file', ?3, ?4, ?5, ?6, ?7, ?8, ?9, NULL)
+                             ON CONFLICT(space, path) DO UPDATE SET
+                                kind='file', size=excluded.size, mime=excluded.mime,
+                                sha256=excluded.sha256, chunk_hashes=excluded.chunk_hashes,
+                                rev=excluded.rev, updated_at=excluded.updated_at,
+                                updated_by=excluded.updated_by, deleted_at=NULL",
+                            params![
+                                space.as_str(),
+                                p,
+                                t.size as i64,
+                                t.mime,
+                                t.sha256,
+                                chunks_json,
+                                new_rev,
+                                now,
+                                device
+                            ],
+                        )?;
+                    }
+                }
+                (Some(c), None) => {
+                    actions.push(RewindAction {
+                        path: p.clone(),
+                        action: "delete".to_owned(),
+                        from_rev: Some(c.rev),
+                        to_rev: None,
+                    });
+                    deleted += 1;
+                    if !dry_run {
+                        archive_node_to_versions(&tx, c)?;
+                        let new_rev = next_rev(&tx)?;
+                        tx.execute(
+                            "UPDATE drive_nodes SET deleted_at=?1, rev=?2, updated_at=?1, updated_by=?3
+                             WHERE space=?4 AND path=?5",
+                            params![now, new_rev, device, space.as_str(), p],
+                        )?;
+                    }
+                }
+            }
+        }
+
+        let applied_rev: i64 = tx.query_row(
+            "SELECT value FROM drive_meta WHERE key = 'latest_rev'",
+            [],
+            |r| r.get(0),
+        )?;
+        if !dry_run {
+            tx.commit()?;
+        }
+
+        Ok(RewindResult {
+            space: space.as_str().to_owned(),
+            prefix: norm_prefix,
+            target_rev: resolved_rev,
+            dry_run,
+            applied_rev,
+            restored,
+            recreated,
+            deleted,
+            actions,
+        })
     }
 
     /// Copies an ephemeral Stream item permanently into `sync`, `vault`, or a shared space.
@@ -1395,6 +2444,7 @@ impl Store {
                 "DELETE FROM drive_nodes WHERE deleted_at IS NOT NULL AND deleted_at <= ?1",
                 [trash_cutoff],
             )?;
+            let _ = prune_drive_versions_tx(&tx, now)?;
 
             let mut referenced = HashSet::new();
             let mut collect = |sql: &str| -> Result<()> {

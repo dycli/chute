@@ -522,6 +522,23 @@
   .preview-box img, .preview-box video { max-width: 100%; max-height: 56vh; display: block; margin: 0 auto; border-radius: 6px; }
   .preview-box pre { margin: 0; font-family: var(--mono); font-size: 0.83rem; white-space: pre-wrap; word-break: break-word; }
   .preview-box iframe { width: 100%; height: 56vh; border: none; border-radius: 6px; background: #fff; }
+  .diff-box {
+    margin-top: 8px;
+    background: var(--bg);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 8px 10px;
+    max-height: 44vh;
+    overflow: auto;
+    font-family: var(--mono);
+    font-size: 0.8rem;
+    line-height: 1.42;
+    white-space: pre;
+  }
+  .diff-add { display: block; background: rgba(46, 160, 67, 0.16); color: #3fb950; }
+  .diff-del { display: block; background: rgba(248, 81, 73, 0.16); color: #f85149; }
+  .diff-hunk { display: block; color: var(--accent); opacity: 0.9; margin-top: 4px; }
+  .diff-ctx { display: block; color: var(--muted); }
   .hidden { display: none !important; }
 
   .toast {
@@ -608,6 +625,7 @@
         <label class="btn primary" for="driveFileInput">Upload</label>
         <input id="driveFileInput" type="file" multiple hidden>
         <button id="mkdirBtn" type="button">+ Folder</button>
+        <button id="rewindBtn" type="button">Rewind</button>
         <button id="requestBtn" type="button">Request Files</button>
         <button id="trashBtn" type="button">Trash</button>
       </div>
@@ -923,6 +941,61 @@
       </div>
     </div>
     <div class="preview-box" id="previewBox"></div>
+  </div>
+</div>
+
+<!-- VERSION HISTORY MODAL -->
+<div class="overlay" id="historyOverlay">
+  <div class="modal wide">
+    <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:8px;">
+      <div>
+        <h2 id="historyTitle" style="margin:0;">Version History</h2>
+        <div class="hint" id="historySub"></div>
+      </div>
+      <button id="closeHistoryBtn" type="button">Close</button>
+    </div>
+    <div id="historyList" style="max-height:36vh;overflow:auto;"></div>
+    <div id="historyDiffWrap" class="hidden">
+      <div style="display:flex;justify-content:space-between;align-items:center;margin-top:10px;">
+        <strong id="historyDiffTitle" style="font-size:0.86rem;"></strong>
+        <button id="closeDiffBtn" type="button">Hide Diff</button>
+      </div>
+      <div class="diff-box" id="historyDiffBox"></div>
+    </div>
+  </div>
+</div>
+
+<!-- SNAPSHOTS & FOLDER REWIND MODAL -->
+<div class="overlay" id="rewindOverlay">
+  <div class="modal wide">
+    <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:10px;">
+      <div>
+        <h2 style="margin:0;">Snapshots &amp; Folder Rewind</h2>
+        <div class="hint" id="rewindScopeLabel"></div>
+      </div>
+      <button id="closeRewindBtn" type="button">Close</button>
+    </div>
+    <form id="snapshotCreateForm" style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:12px;">
+      <input id="snapNameInput" type="text" placeholder="Checkpoint name (e.g. before-cleanup)" style="flex:1;min-width:180px;">
+      <input id="snapNoteInput" type="text" placeholder="Optional note" style="flex:1;min-width:150px;">
+      <button type="submit" class="primary">Save Snapshot</button>
+    </form>
+    <div id="rewindPreviewBox" class="hidden" style="border:1px solid var(--accent);border-radius:9px;padding:10px;margin-bottom:12px;background:var(--bg);">
+      <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
+        <strong id="rewindPreviewTitle" style="font-size:0.88rem;"></strong>
+        <div class="toolbar">
+          <button type="button" id="cancelRewindPreviewBtn">Cancel</button>
+          <button type="button" id="confirmRewindBtn" class="primary">Confirm Rewind</button>
+        </div>
+      </div>
+      <div id="rewindPreviewList" style="max-height:22vh;overflow:auto;margin-top:8px;font-family:var(--mono);font-size:0.8rem;"></div>
+    </div>
+    <div style="max-height:46vh;overflow:auto;">
+      <div class="hint" style="margin-bottom:6px;font-weight:600;">Named Snapshots (protected from retention pruning)</div>
+      <div id="snapshotsList"></div>
+      <div class="hint" style="margin:12px 0 6px;font-weight:600;">Recent Timeline Restore Points</div>
+      <div id="timelineList"></div>
+    </div>
   </div>
 </div>
 
@@ -1679,6 +1752,7 @@
         addBtn('Purge', () => deleteDriveNode(space, node.path, true), 'danger');
       } else {
         addBtn('Share', () => openShareModal('share', space, node.path, node.kind === 'file'));
+        if (node.kind === 'file') addBtn('History', () => openHistoryModal(space, node.path));
         if (space === 'sync' || space === 'vault') addBtn(otherLabel, () => moveBetweenSpaces(space, node.path, otherSpace));
         if (node.kind === 'file') addBtn('Download', () => downloadDriveNode(space, node));
         addBtn('Trash', () => deleteDriveNode(space, node.path, false), 'danger');
@@ -1762,6 +1836,156 @@
     const qs = new URLSearchParams({ path: node.path });
     const res = await apiFetch(`/api/drive/${encodeURIComponent(space)}/content?` + qs.toString());
     if (res.ok) triggerDownload(await res.blob(), node.path.split('/').pop());
+  }
+
+  let historyCtx = null;
+  async function openHistoryModal(space, path) {
+    historyCtx = { space, path };
+    $('historyTitle').textContent = path.split('/').pop();
+    $('historySub').textContent = `${space}:/${path} · 30d full + 180d daily + named snapshots`;
+    $('historyDiffWrap').classList.add('hidden');
+    $('historyList').innerHTML = '<div class="empty">Loading versions...</div>';
+    $('historyOverlay').classList.add('open');
+    const qs = new URLSearchParams({ path });
+    const res = await apiFetch(`/api/drive/${encodeURIComponent(space)}/versions?` + qs.toString());
+    if (!res.ok) { $('historyList').innerHTML = '<div class="empty">Failed to load history.</div>'; return; }
+    const data = await res.json();
+    const list = $('historyList'); list.innerHTML = '';
+    if (data.current && !data.current.deleted_at) {
+      const c = data.current;
+      const curRow = document.createElement('div'); curRow.className = 'link-row';
+      curRow.innerHTML = `<div><span class="badge">CURRENT</span> <strong>rev ${c.rev}</strong> · ${fmtSize(c.size)} · ${escapeHtml(c.updated_by)} · ${fmtTime(c.updated_at)}</div>`;
+      list.appendChild(curRow);
+    }
+    const versions = data.versions || [];
+    if (!versions.length) {
+      const e = document.createElement('div'); e.className = 'empty'; e.textContent = 'No older revisions saved yet. Edits to this file are archived automatically.';
+      list.appendChild(e);
+      return;
+    }
+    for (const v of versions) {
+      const r = document.createElement('div'); r.className = 'link-row';
+      const info = document.createElement('div');
+      info.innerHTML = `<strong>rev ${v.rev}</strong> · ${fmtSize(v.size)} · ${escapeHtml(v.updated_by)} · ${fmtTime(v.updated_at)} <span class="hint">${escapeHtml((v.sha256 || '').slice(0, 10))}</span>`;
+      const acts = document.createElement('div'); acts.className = 'actions';
+      const mkBtn = (lbl, fn, cls = '') => { const b = document.createElement('button'); b.type = 'button'; b.textContent = lbl; if (cls) b.className = cls; b.onclick = fn; acts.appendChild(b); };
+      mkBtn('Diff', () => showVersionDiff(space, path, v.rev));
+      mkBtn('Download', async () => {
+        const dqs = new URLSearchParams({ path, rev: String(v.rev) });
+        const dres = await apiFetch(`/api/drive/${encodeURIComponent(space)}/versions/content?` + dqs.toString());
+        if (dres.ok) triggerDownload(await dres.blob(), `rev${v.rev}-${path.split('/').pop()}`);
+      });
+      mkBtn('Restore', async () => {
+        if (!confirm(`Restore ${path} to rev ${v.rev}? (Current version is archived first and undoable.)`)) return;
+        const rres = await apiFetch(`/api/drive/${encodeURIComponent(space)}/versions/restore`, {
+          method: 'POST', headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ path, rev: v.rev, device })
+        });
+        if (rres.ok) { toast(`Restored to rev ${v.rev}`); fetchDrive(); openHistoryModal(space, path); }
+        else toast('Restore failed');
+      }, 'primary');
+      r.appendChild(info); r.appendChild(acts); list.appendChild(r);
+    }
+  }
+
+  async function showVersionDiff(space, path, fromRev) {
+    const qs = new URLSearchParams({ path, from_rev: String(fromRev) });
+    const res = await apiFetch(`/api/drive/${encodeURIComponent(space)}/versions/diff?` + qs.toString());
+    if (!res.ok) { toast('Could not compute diff'); return; }
+    const d = await res.json();
+    $('historyDiffWrap').classList.remove('hidden');
+    const box = $('historyDiffBox'); box.innerHTML = '';
+    if (!d.is_text) {
+      $('historyDiffTitle').textContent = `rev ${d.from_rev} → rev ${d.to_rev} (binary or >256 KiB)`;
+      box.textContent = `rev ${d.from_rev}: ${fmtSize(d.from_size)} (${(d.from_sha256 || '').slice(0, 12)})\nrev ${d.to_rev}: ${fmtSize(d.to_size)} (${(d.to_sha256 || '').slice(0, 12)})`;
+      return;
+    }
+    $('historyDiffTitle').textContent = `rev ${d.from_rev} → rev ${d.to_rev} (+${d.added} -${d.removed})`;
+    if (!d.diff) { box.textContent = 'Identical content.'; return; }
+    for (const line of d.diff.split('\n')) {
+      if (!line) continue;
+      const span = document.createElement('span');
+      if (line.startsWith('@@')) span.className = 'diff-hunk';
+      else if (line.startsWith('+')) span.className = 'diff-add';
+      else if (line.startsWith('-')) span.className = 'diff-del';
+      else span.className = 'diff-ctx';
+      span.textContent = line;
+      box.appendChild(span);
+    }
+  }
+
+  let pendingRewind = null;
+  async function openRewindModal() {
+    const space = activeDriveSpace;
+    const prefix = drivePrefix[space] || '';
+    pendingRewind = null;
+    $('rewindPreviewBox').classList.add('hidden');
+    $('rewindScopeLabel').textContent = `Scope: ${space}:/${prefix} · Rewinds archive current versions first (undoable)`;
+    $('snapshotsList').innerHTML = '<div class="empty">Loading...</div>';
+    $('timelineList').innerHTML = '';
+    $('rewindOverlay').classList.add('open');
+    const qs = new URLSearchParams();
+    if (prefix) qs.set('prefix', prefix);
+    const res = await apiFetch(`/api/drive/${encodeURIComponent(space)}/snapshots?` + qs.toString());
+    if (!res.ok) { $('snapshotsList').innerHTML = '<div class="empty">Failed to load snapshots.</div>'; return; }
+    const data = await res.json();
+    const sList = $('snapshotsList'); sList.innerHTML = '';
+    if (!(data.snapshots || []).length) {
+      sList.innerHTML = '<div class="empty">No named snapshots yet. Save one above before big edits.</div>';
+    } else {
+      for (const s of data.snapshots) {
+        const row = document.createElement('div'); row.className = 'link-row';
+        const info = document.createElement('div');
+        info.innerHTML = `<span class="badge">SNAP</span> <strong>${escapeHtml(s.name)}</strong> · rev ${s.rev} · ${fmtTime(s.created_at)} <span class="hint">${escapeHtml(s.note || '')}</span>`;
+        const acts = document.createElement('div'); acts.className = 'actions';
+        const prevBtn = document.createElement('button'); prevBtn.type = 'button'; prevBtn.textContent = 'Preview Rewind';
+        prevBtn.onclick = () => previewRewind(space, prefix, s.rev, `snapshot "${s.name}" (rev ${s.rev})`);
+        const delBtn = document.createElement('button'); delBtn.type = 'button'; delBtn.className = 'danger'; delBtn.textContent = 'Delete';
+        delBtn.onclick = async () => {
+          const dr = await apiFetch(`/api/drive/${encodeURIComponent(space)}/snapshots/${s.id}`, { method: 'DELETE' });
+          if (dr.ok) { toast('Snapshot deleted'); openRewindModal(); }
+        };
+        acts.appendChild(prevBtn); acts.appendChild(delBtn);
+        row.appendChild(info); row.appendChild(acts); sList.appendChild(row);
+      }
+    }
+    const tList = $('timelineList'); tList.innerHTML = '';
+    if (!(data.timeline || []).length) {
+      tList.innerHTML = '<div class="empty">No timeline points yet.</div>';
+    } else {
+      for (const pt of data.timeline) {
+        const row = document.createElement('div'); row.className = 'link-row';
+        const info = document.createElement('div');
+        info.innerHTML = `<strong>rev ${pt.rev}</strong> · ${fmtTime(pt.updated_at)} · ${pt.paths_changed} change(s) · ${escapeHtml(pt.updated_by)} <span class="hint">${escapeHtml(pt.sample_path)}</span>`;
+        const btn = document.createElement('button'); btn.type = 'button'; btn.textContent = 'Preview Rewind';
+        btn.onclick = () => previewRewind(space, prefix, pt.rev, `rev ${pt.rev} (${fmtTime(pt.updated_at)})`);
+        row.appendChild(info); row.appendChild(btn); tList.appendChild(row);
+      }
+    }
+  }
+
+  async function previewRewind(space, prefix, targetRev, label) {
+    const res = await apiFetch(`/api/drive/${encodeURIComponent(space)}/rewind`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ prefix: prefix || null, target_rev: targetRev, dry_run: true, device })
+    });
+    if (!res.ok) { toast('Preview failed'); return; }
+    const r = await res.json();
+    pendingRewind = { space, prefix, targetRev };
+    $('rewindPreviewBox').classList.remove('hidden');
+    $('rewindPreviewTitle').textContent = `Rewind to ${label}: ${r.restored} restore, ${r.recreated} recreate, ${r.deleted} soft-delete`;
+    const list = $('rewindPreviewList'); list.innerHTML = '';
+    if (!(r.actions || []).length) {
+      list.textContent = 'Already matches that point in time — no file changes needed.';
+      $('confirmRewindBtn').disabled = true;
+    } else {
+      $('confirmRewindBtn').disabled = false;
+      for (const a of r.actions) {
+        const line = document.createElement('div');
+        line.textContent = `${a.action.toUpperCase().padEnd(9)} ${a.path}`;
+        list.appendChild(line);
+      }
+    }
   }
   function triggerDownload(blob, filename) {
     const url = URL.createObjectURL(blob);
@@ -2962,6 +3186,41 @@
     });
     if (res.ok) { toast('Created folder'); fetchDrive(); }
   };
+  $('rewindBtn').onclick = openRewindModal;
+  $('closeHistoryBtn').onclick = () => $('historyOverlay').classList.remove('open');
+  $('closeDiffBtn').onclick = () => $('historyDiffWrap').classList.add('hidden');
+  $('closeRewindBtn').onclick = () => $('rewindOverlay').classList.remove('open');
+  $('cancelRewindPreviewBtn').onclick = () => { pendingRewind = null; $('rewindPreviewBox').classList.add('hidden'); };
+  $('confirmRewindBtn').onclick = async () => {
+    if (!pendingRewind) return;
+    const { space, prefix, targetRev } = pendingRewind;
+    const res = await apiFetch(`/api/drive/${encodeURIComponent(space)}/rewind`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ prefix: prefix || null, target_rev: targetRev, dry_run: false, device })
+    });
+    if (res.ok) {
+      const r = await res.json();
+      toast(`Rewound: ${r.restored} restored, ${r.recreated} recreated, ${r.deleted} deleted`);
+      $('rewindOverlay').classList.remove('open');
+      fetchDrive();
+    } else toast('Rewind failed');
+  };
+  $('snapshotCreateForm').onsubmit = async e => {
+    e.preventDefault();
+    const name = $('snapNameInput').value.trim();
+    if (!name) return;
+    const space = activeDriveSpace;
+    const prefix = drivePrefix[space] || '';
+    const res = await apiFetch(`/api/drive/${encodeURIComponent(space)}/snapshots`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name, prefix, note: $('snapNoteInput').value.trim(), device })
+    });
+    if (res.ok) {
+      $('snapNameInput').value = ''; $('snapNoteInput').value = '';
+      toast('Saved snapshot ' + name);
+      openRewindModal();
+    } else toast('Could not save snapshot');
+  };
   $('requestBtn').onclick = () => openShareModal('request', activeDriveSpace, drivePrefix[activeDriveSpace] || '', false);
   $('trashBtn').onclick = () => { showTrash = !showTrash; $('trashBtn').classList.toggle('active-pill', showTrash); fetchDrive(); };
   $('clearBtn').onclick = async () => { if (!confirm('Clear your Drop history?')) return; await apiFetch('/api/items', { method: 'DELETE' }); dropItems = []; renderDrop(); toast('Cleared'); };
@@ -2971,7 +3230,7 @@
   window.addEventListener('keydown', e => {
     if (e.key === 'Escape') {
       closePreview();
-      ['setupOverlay', 'shareOverlay', 'linksOverlay', 'vaultItemOverlay', 'importOverlay', 'recoveryOverlay'].forEach(id => $(id).classList.remove('open'));
+      ['setupOverlay', 'shareOverlay', 'linksOverlay', 'vaultItemOverlay', 'importOverlay', 'recoveryOverlay', 'historyOverlay', 'rewindOverlay'].forEach(id => $(id).classList.remove('open'));
       return;
     }
     const tag = (e.target && e.target.tagName) || '';

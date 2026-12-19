@@ -424,6 +424,17 @@ fn drive_view(s: &Ui, t: &Theme, is_crate: bool) -> El {
     }
     banner_actions = banner_actions
         .child(
+            Button::new("Rewind")
+                .variant(if s.rewind_open {
+                    ButtonVariant::Contrast
+                } else {
+                    ButtonVariant::Outline
+                })
+                .on_press(|u: &mut Ui| u.toggle_rewind())
+                .build(&t.kit)
+                .key("drive-rewind-btn"),
+        )
+        .child(
             Button::new("Open Folder")
                 .variant(ButtonVariant::Outline)
                 .on_press(move |_: &mut Ui| backend::open_external(&open_target))
@@ -567,6 +578,14 @@ fn drive_view(s: &Ui, t: &Theme, is_crate: bool) -> El {
                         .build(&t.kit),
                 );
             } else {
+                let hist_sp = sp_cur.clone();
+                let hist_p = path_full.clone();
+                acts = acts.child(
+                    Button::new("History")
+                        .variant(ButtonVariant::Ghost)
+                        .on_press(move |u: &mut Ui| u.open_history(hist_sp.clone(), hist_p.clone()))
+                        .build(&t.kit),
+                );
                 let dl_sp = sp_cur.clone();
                 let dl_p = path_full.clone();
                 acts = acts.child(
@@ -721,6 +740,354 @@ fn drive_view(s: &Ui, t: &Theme, is_crate: bool) -> El {
             );
         }
         view_col = view_col.child(extra_card);
+    }
+
+    if let Some((h_space, h_path)) = &s.history_target {
+        let mut hcard = col()
+            .w_full()
+            .px(12.0)
+            .py(10.0)
+            .radius(10.0)
+            .fill(t.surface)
+            .border(1.0, t.copper)
+            .gap(8.0)
+            .child(
+                row()
+                    .w_full()
+                    .justify_between()
+                    .items_center()
+                    .child(
+                        col()
+                            .gap(1.0)
+                            .child(
+                                text(format!("Version History · {h_path}"))
+                                    .font(TITLE_MD)
+                                    .color(t.ink),
+                            )
+                            .child(
+                                text("30d full + 180d daily + named snapshots · restores are undoable")
+                                    .font(CAPTION)
+                                    .color(t.soft),
+                            ),
+                    )
+                    .child(
+                        Button::new("Close")
+                            .variant(ButtonVariant::Ghost)
+                            .on_press(|u: &mut Ui| u.close_history())
+                            .build(&t.kit),
+                    ),
+            );
+        if let Some(cur) = &s.history_current {
+            hcard = hcard.child(
+                text(format!(
+                    "CURRENT  rev {} · {} · {}",
+                    cur.rev,
+                    backend::format_size(cur.size),
+                    cur.updated_by
+                ))
+                .font(CAPTION)
+                .color(t.copper),
+            );
+        }
+        if s.history_versions.is_empty() {
+            hcard = hcard.child(
+                text("No prior versions saved yet.")
+                    .font(BODY)
+                    .color(t.soft),
+            );
+        } else {
+            for ver in s.history_versions.iter().take(8) {
+                let d_sp = h_space.clone();
+                let d_p = h_path.clone();
+                let d_rev = ver.rev;
+                let r_sp = h_space.clone();
+                let r_p = h_path.clone();
+                let r_pfx = s.drive_prefix.clone();
+                let r_rev = ver.rev;
+                hcard = hcard.child(
+                    row()
+                        .w_full()
+                        .justify_between()
+                        .items_center()
+                        .gap(8.0)
+                        .child(
+                            text(format!(
+                                "rev {} · {} · {} · {}",
+                                ver.rev,
+                                backend::format_size(ver.size),
+                                ver.updated_by,
+                                &ver.sha256[..ver.sha256.len().min(10)]
+                            ))
+                            .font(BODY)
+                            .color(t.ink),
+                        )
+                        .child(
+                            row()
+                                .gap(6.0)
+                                .child(
+                                    Button::new("Diff")
+                                        .variant(ButtonVariant::Outline)
+                                        .on_press(move |u: &mut Ui| {
+                                            u.backend.fetch_version_diff(
+                                                d_sp.clone(),
+                                                d_p.clone(),
+                                                d_rev,
+                                            )
+                                        })
+                                        .build(&t.kit),
+                                )
+                                .child(
+                                    Button::new("Restore")
+                                        .variant(ButtonVariant::Contrast)
+                                        .on_press(move |u: &mut Ui| {
+                                            u.backend.restore_version(
+                                                r_sp.clone(),
+                                                r_p.clone(),
+                                                r_rev,
+                                                r_pfx.clone(),
+                                            )
+                                        })
+                                        .build(&t.kit),
+                                ),
+                        ),
+                );
+            }
+        }
+        if let Some(diff) = &s.history_diff {
+            let summary = if diff.is_text {
+                format!(
+                    "Diff rev {} → rev {} (+{} -{})",
+                    diff.from_rev, diff.to_rev, diff.added, diff.removed
+                )
+            } else {
+                format!(
+                    "Binary/large diff: rev {} ({}) → rev {} ({})",
+                    diff.from_rev,
+                    backend::format_size(diff.from_size),
+                    diff.to_rev,
+                    backend::format_size(diff.to_size)
+                )
+            };
+            let body: String = if diff.is_text {
+                diff.diff.lines().take(24).collect::<Vec<_>>().join("\n")
+            } else {
+                format!(
+                    "{} -> {}",
+                    &diff.from_sha256[..diff.from_sha256.len().min(16)],
+                    &diff.to_sha256[..diff.to_sha256.len().min(16)]
+                )
+            };
+            hcard = hcard.child(
+                col()
+                    .w_full()
+                    .px(10.0)
+                    .py(8.0)
+                    .radius(8.0)
+                    .fill(t.bg)
+                    .border(1.0, t.border)
+                    .gap(4.0)
+                    .child(text(summary).font(BODY_MED).color(t.copper))
+                    .child(
+                        text(if body.is_empty() {
+                            "Identical content.".to_owned()
+                        } else {
+                            body
+                        })
+                        .font(CAPTION)
+                        .color(t.ink)
+                        .wrap(),
+                    ),
+            );
+        }
+        view_col = view_col.child(hcard);
+    }
+
+    if s.rewind_open {
+        let mut rcard = col()
+            .w_full()
+            .px(12.0)
+            .py(10.0)
+            .radius(10.0)
+            .fill(t.surface)
+            .border(1.0, t.copper)
+            .gap(8.0)
+            .child(
+                row()
+                    .w_full()
+                    .justify_between()
+                    .items_center()
+                    .child(
+                        text(format!(
+                            "Snapshots & Folder Rewind · {}:/{}",
+                            space_key, s.drive_prefix
+                        ))
+                        .font(TITLE_MD)
+                        .color(t.ink),
+                    )
+                    .child(
+                        Button::new("Close")
+                            .variant(ButtonVariant::Ghost)
+                            .on_press(|u: &mut Ui| u.toggle_rewind())
+                            .build(&t.kit),
+                    ),
+            )
+            .child(
+                row()
+                    .w_full()
+                    .gap(8.0)
+                    .items_center()
+                    .child(
+                        TextInput::new(&s.snapshot_name_input)
+                            .placeholder("Checkpoint name (e.g. before-cleanup)…")
+                            .width(None)
+                            .on_edit(|u: &mut Ui| &mut u.snapshot_name_input)
+                            .on_submit(|u: &mut Ui, _| u.submit_snapshot())
+                            .build(&t.kit)
+                            .grow(1.0),
+                    )
+                    .child(
+                        Button::new("Save Snapshot")
+                            .variant(ButtonVariant::Contrast)
+                            .on_press(|u: &mut Ui| u.submit_snapshot())
+                            .build(&t.kit),
+                    ),
+            );
+
+        if let Some(prev) = &s.rewind_preview {
+            let apply_sp = space_key.clone();
+            let apply_pfx = s.drive_prefix.clone();
+            let apply_rev = prev.target_rev;
+            let mut pbox = col()
+                .w_full()
+                .px(10.0)
+                .py(8.0)
+                .radius(8.0)
+                .fill(t.bg)
+                .border(1.0, t.copper)
+                .gap(4.0)
+                .child(
+                    row()
+                        .w_full()
+                        .justify_between()
+                        .items_center()
+                        .child(
+                            text(format!(
+                                "Preview rev {}: {} restore · {} recreate · {} soft-delete",
+                                prev.target_rev, prev.restored, prev.recreated, prev.deleted
+                            ))
+                            .font(BODY_MED)
+                            .color(t.ink),
+                        )
+                        .child(
+                            Button::new("Confirm Rewind")
+                                .variant(ButtonVariant::Contrast)
+                                .on_press(move |u: &mut Ui| {
+                                    u.backend.run_rewind(
+                                        apply_sp.clone(),
+                                        apply_pfx.clone(),
+                                        apply_rev,
+                                        false,
+                                    )
+                                })
+                                .build(&t.kit),
+                        ),
+                );
+            for a in prev.actions.iter().take(8) {
+                pbox = pbox.child(
+                    text(format!("{:<9} {}", a.action.to_uppercase(), a.path))
+                        .font(CAPTION)
+                        .color(t.mid),
+                );
+            }
+            rcard = rcard.child(pbox);
+        }
+
+        if !s.snapshots.is_empty() {
+            rcard = rcard.child(text("Named Snapshots").font(CAPTION).color(t.soft));
+            for snap in s.snapshots.iter().take(6) {
+                let p_sp = space_key.clone();
+                let p_pfx = s.drive_prefix.clone();
+                let p_rev = snap.rev;
+                let d_sp = space_key.clone();
+                let d_pfx = s.drive_prefix.clone();
+                let d_id = snap.id;
+                rcard = rcard.child(
+                    row()
+                        .w_full()
+                        .justify_between()
+                        .items_center()
+                        .child(
+                            text(format!(
+                                "{} · rev {} · {}",
+                                snap.name, snap.rev, snap.created_by
+                            ))
+                            .font(BODY)
+                            .color(t.ink),
+                        )
+                        .child(
+                            row()
+                                .gap(6.0)
+                                .child(
+                                    Button::new("Preview Rewind")
+                                        .variant(ButtonVariant::Outline)
+                                        .on_press(move |u: &mut Ui| {
+                                            u.backend.run_rewind(
+                                                p_sp.clone(),
+                                                p_pfx.clone(),
+                                                p_rev,
+                                                true,
+                                            )
+                                        })
+                                        .build(&t.kit),
+                                )
+                                .child(
+                                    Button::new("Delete")
+                                        .variant(ButtonVariant::Ghost)
+                                        .on_press(move |u: &mut Ui| {
+                                            u.backend.delete_snapshot(
+                                                d_sp.clone(),
+                                                d_pfx.clone(),
+                                                d_id,
+                                            )
+                                        })
+                                        .build(&t.kit),
+                                ),
+                        ),
+                );
+            }
+        }
+        if !s.timeline.is_empty() {
+            rcard = rcard.child(text("Recent Timeline").font(CAPTION).color(t.soft));
+            for pt in s.timeline.iter().take(6) {
+                let p_sp = space_key.clone();
+                let p_pfx = s.drive_prefix.clone();
+                let p_rev = pt.rev;
+                rcard = rcard.child(
+                    row()
+                        .w_full()
+                        .justify_between()
+                        .items_center()
+                        .child(
+                            text(format!(
+                                "rev {} · {} change(s) · {} ({})",
+                                pt.rev, pt.paths_changed, pt.updated_by, pt.sample_path
+                            ))
+                            .font(BODY)
+                            .color(t.mid),
+                        )
+                        .child(
+                            Button::new("Preview Rewind")
+                                .variant(ButtonVariant::Outline)
+                                .on_press(move |u: &mut Ui| {
+                                    u.backend
+                                        .run_rewind(p_sp.clone(), p_pfx.clone(), p_rev, true)
+                                })
+                                .build(&t.kit),
+                        ),
+                );
+            }
+        }
+        view_col = view_col.child(rcard);
     }
 
     view_col.child(space_chips).child(nav).child(list)

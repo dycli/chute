@@ -164,6 +164,17 @@ pub enum Update {
         folders: Vec<chute::config::SyncFolderConfig>,
         message: String,
     },
+    VersionsLoaded {
+        space: String,
+        path: String,
+        res: Result<(Option<DriveNode>, Vec<chute::DriveVersion>), String>,
+    },
+    DiffLoaded(Result<chute::DriveDiffResult, String>),
+    SnapshotsLoaded {
+        space: String,
+        res: Result<(Vec<chute::DriveSnapshot>, Vec<chute::TimelinePoint>), String>,
+    },
+    RewindPreview(Result<chute::RewindResult, String>),
     Toast(String),
     Error(String),
 }
@@ -572,6 +583,224 @@ impl Backend {
                 }
                 Err(e) => {
                     let _ = tx.send(Update::Error(format!("Move failed: {e}")));
+                }
+            }
+            if let Some(w) = waker {
+                w();
+            }
+        });
+    }
+
+    pub fn fetch_versions(&self, space_key: String, remote_path: String) {
+        let client = self.client.clone();
+        let tx = self.tx.clone();
+        let waker = self.waker.read().ok().and_then(|g| g.clone());
+        self.rt.spawn(async move {
+            let space = Space::parse(&space_key).unwrap_or(Space::Sync);
+            let res = client
+                .drive_versions(space, &remote_path)
+                .await
+                .map_err(|e| e.to_string());
+            let _ = tx.send(Update::VersionsLoaded {
+                space: space_key,
+                path: remote_path,
+                res,
+            });
+            if let Some(w) = waker {
+                w();
+            }
+        });
+    }
+
+    pub fn fetch_version_diff(&self, space_key: String, remote_path: String, from_rev: i64) {
+        let client = self.client.clone();
+        let tx = self.tx.clone();
+        let waker = self.waker.read().ok().and_then(|g| g.clone());
+        self.rt.spawn(async move {
+            let space = Space::parse(&space_key).unwrap_or(Space::Sync);
+            let res = client
+                .drive_version_diff(space, &remote_path, from_rev, None)
+                .await
+                .map_err(|e| e.to_string());
+            let _ = tx.send(Update::DiffLoaded(res));
+            if let Some(w) = waker {
+                w();
+            }
+        });
+    }
+
+    pub fn restore_version(
+        &self,
+        space_key: String,
+        remote_path: String,
+        rev: i64,
+        prefix: String,
+    ) {
+        let client = self.client.clone();
+        let tx = self.tx.clone();
+        let waker = self.waker.read().ok().and_then(|g| g.clone());
+        self.rt.spawn(async move {
+            let space = Space::parse(&space_key).unwrap_or(Space::Sync);
+            match client
+                .drive_version_restore(space.clone(), &remote_path, rev)
+                .await
+            {
+                Ok(node) => {
+                    let _ = tx.send(Update::Toast(format!(
+                        "Restored {} to rev {rev} (live rev {})",
+                        node.path, node.rev
+                    )));
+                    let pfx = (!prefix.is_empty()).then_some(prefix.as_str());
+                    let res = client
+                        .drive_list(space.clone(), pfx, false, None)
+                        .await
+                        .map_err(|e| e.to_string());
+                    let _ = tx.send(Update::DriveLoaded {
+                        space: space_key.clone(),
+                        prefix,
+                        res,
+                    });
+                    let vres = client
+                        .drive_versions(space, &remote_path)
+                        .await
+                        .map_err(|e| e.to_string());
+                    let _ = tx.send(Update::VersionsLoaded {
+                        space: space_key,
+                        path: remote_path,
+                        res: vres,
+                    });
+                }
+                Err(e) => {
+                    let _ = tx.send(Update::Error(format!("Restore failed: {e}")));
+                }
+            }
+            if let Some(w) = waker {
+                w();
+            }
+        });
+    }
+
+    pub fn fetch_snapshots(&self, space_key: String, prefix: String) {
+        let client = self.client.clone();
+        let tx = self.tx.clone();
+        let waker = self.waker.read().ok().and_then(|g| g.clone());
+        self.rt.spawn(async move {
+            let space = Space::parse(&space_key).unwrap_or(Space::Sync);
+            let pfx = (!prefix.is_empty()).then_some(prefix.as_str());
+            let res = client
+                .drive_list_snapshots(space, pfx)
+                .await
+                .map(|(_, snaps, tl)| (snaps, tl))
+                .map_err(|e| e.to_string());
+            let _ = tx.send(Update::SnapshotsLoaded {
+                space: space_key,
+                res,
+            });
+            if let Some(w) = waker {
+                w();
+            }
+        });
+    }
+
+    pub fn create_snapshot(&self, space_key: String, prefix: String, name: String) {
+        let client = self.client.clone();
+        let tx = self.tx.clone();
+        let waker = self.waker.read().ok().and_then(|g| g.clone());
+        self.rt.spawn(async move {
+            let space = Space::parse(&space_key).unwrap_or(Space::Sync);
+            match client
+                .drive_create_snapshot(space.clone(), &prefix, &name, "")
+                .await
+            {
+                Ok(snap) => {
+                    let _ = tx.send(Update::Toast(format!(
+                        "Saved snapshot '{}' at rev {}",
+                        snap.name, snap.rev
+                    )));
+                    let pfx = (!prefix.is_empty()).then_some(prefix.as_str());
+                    let res = client
+                        .drive_list_snapshots(space, pfx)
+                        .await
+                        .map(|(_, snaps, tl)| (snaps, tl))
+                        .map_err(|e| e.to_string());
+                    let _ = tx.send(Update::SnapshotsLoaded {
+                        space: space_key,
+                        res,
+                    });
+                }
+                Err(e) => {
+                    let _ = tx.send(Update::Error(format!("Snapshot failed: {e}")));
+                }
+            }
+            if let Some(w) = waker {
+                w();
+            }
+        });
+    }
+
+    pub fn delete_snapshot(&self, space_key: String, prefix: String, id: i64) {
+        let client = self.client.clone();
+        let tx = self.tx.clone();
+        let waker = self.waker.read().ok().and_then(|g| g.clone());
+        self.rt.spawn(async move {
+            let space = Space::parse(&space_key).unwrap_or(Space::Sync);
+            match client.drive_delete_snapshot(space.clone(), id).await {
+                Ok(_) => {
+                    let _ = tx.send(Update::Toast("Snapshot deleted".into()));
+                    let pfx = (!prefix.is_empty()).then_some(prefix.as_str());
+                    let res = client
+                        .drive_list_snapshots(space, pfx)
+                        .await
+                        .map(|(_, snaps, tl)| (snaps, tl))
+                        .map_err(|e| e.to_string());
+                    let _ = tx.send(Update::SnapshotsLoaded {
+                        space: space_key,
+                        res,
+                    });
+                }
+                Err(e) => {
+                    let _ = tx.send(Update::Error(format!("Delete failed: {e}")));
+                }
+            }
+            if let Some(w) = waker {
+                w();
+            }
+        });
+    }
+
+    pub fn run_rewind(&self, space_key: String, prefix: String, target_rev: i64, dry_run: bool) {
+        let client = self.client.clone();
+        let tx = self.tx.clone();
+        let waker = self.waker.read().ok().and_then(|g| g.clone());
+        self.rt.spawn(async move {
+            let space = Space::parse(&space_key).unwrap_or(Space::Sync);
+            let pfx = (!prefix.is_empty()).then_some(prefix.as_str());
+            match client
+                .drive_rewind(space.clone(), pfx, Some(target_rev), None, dry_run)
+                .await
+            {
+                Ok(r) => {
+                    if dry_run {
+                        let _ = tx.send(Update::RewindPreview(Ok(r)));
+                    } else {
+                        let _ = tx.send(Update::Toast(format!(
+                            "Rewound to rev {}: {} restored, {} recreated, {} deleted",
+                            r.target_rev, r.restored, r.recreated, r.deleted
+                        )));
+                        let _ = tx.send(Update::RewindPreview(Err(String::new())));
+                        let res = client
+                            .drive_list(space, pfx, false, None)
+                            .await
+                            .map_err(|e| e.to_string());
+                        let _ = tx.send(Update::DriveLoaded {
+                            space: space_key,
+                            prefix,
+                            res,
+                        });
+                    }
+                }
+                Err(e) => {
+                    let _ = tx.send(Update::Error(format!("Rewind failed: {e}")));
                 }
             }
             if let Some(w) = waker {

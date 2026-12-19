@@ -260,6 +260,50 @@ struct DrivePathQuery {
 }
 
 #[derive(Debug, Deserialize)]
+struct DriveVersionContentQuery {
+    path: String,
+    rev: i64,
+    inline: Option<bool>,
+}
+
+#[derive(Debug, Deserialize)]
+struct DriveVersionDiffQuery {
+    path: String,
+    from_rev: i64,
+    to_rev: Option<i64>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RestoreVersionReq {
+    path: String,
+    rev: i64,
+    device: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct SnapshotsQuery {
+    prefix: Option<String>,
+    limit: Option<usize>,
+}
+
+#[derive(Debug, Deserialize)]
+struct CreateSnapshotReq {
+    name: String,
+    prefix: Option<String>,
+    note: Option<String>,
+    device: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RewindReq {
+    prefix: Option<String>,
+    target_rev: Option<i64>,
+    target_ts: Option<i64>,
+    dry_run: Option<bool>,
+    device: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
 struct MkdirReq {
     path: String,
     device: Option<String>,
@@ -385,6 +429,24 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/drive/{space}/restore", post(drive_restore))
         .route("/drive/{space}/content", get(drive_content))
         .route("/drive/{space}/versions", get(drive_versions))
+        .route(
+            "/drive/{space}/versions/content",
+            get(drive_version_content),
+        )
+        .route("/drive/{space}/versions/diff", get(drive_version_diff))
+        .route(
+            "/drive/{space}/versions/restore",
+            post(drive_version_restore),
+        )
+        .route(
+            "/drive/{space}/snapshots",
+            get(drive_list_snapshots).post(drive_create_snapshot),
+        )
+        .route(
+            "/drive/{space}/snapshots/{id}",
+            delete(drive_delete_snapshot),
+        )
+        .route("/drive/{space}/rewind", post(drive_rewind))
         .route("/drive/move", post(drive_move))
         // Outbound share links & inbound file requests
         .route("/shares", get(list_shares).post(create_share))
@@ -1609,11 +1671,193 @@ async fn drive_versions(
 ) -> std::result::Result<Json<serde_json::Value>, ApiError> {
     let space = resolve_user_space(&state, auth.user_id, &space_raw, false)?;
     let store = state.store.clone();
-    let versions = tokio::task::spawn_blocking(move || store.list_drive_versions(space, &q.path))
+    let path = q.path.clone();
+    let (current, versions) = tokio::task::spawn_blocking(move || {
+        let current = store.get_drive_node(space.clone(), &path, true)?;
+        let versions = store.list_drive_versions(space, &path)?;
+        Ok::<_, anyhow::Error>((current, versions))
+    })
+    .await
+    .map_err(ApiError::internal)?
+    .map_err(|e| ApiError::bad_request(e.to_string()))?;
+    Ok(Json(json!({ "current": current, "versions": versions })))
+}
+
+async fn drive_version_content(
+    State(state): State<Arc<AppState>>,
+    Extension(auth): Extension<AuthUser>,
+    Path(space_raw): Path<String>,
+    Query(q): Query<DriveVersionContentQuery>,
+    headers: HeaderMap,
+) -> std::result::Result<Response, ApiError> {
+    let space = resolve_user_space(&state, auth.user_id, &space_raw, false)?;
+    let store = state.store.clone();
+    let path = q.path.clone();
+    let rev = q.rev;
+    let ver = tokio::task::spawn_blocking(move || store.get_drive_version(space, &path, rev))
         .await
         .map_err(ApiError::internal)?
         .map_err(|e| ApiError::bad_request(e.to_string()))?;
-    Ok(Json(json!({ "versions": versions })))
+    let Some(v) = ver else {
+        return Err(ApiError::not_found("version not found"));
+    };
+    let node = crate::drive::DriveNode {
+        space: v.space,
+        path: v.path,
+        kind: "file".to_owned(),
+        size: v.size,
+        mime: if v.mime.is_empty() {
+            "application/octet-stream".to_owned()
+        } else {
+            v.mime
+        },
+        sha256: v.sha256,
+        chunk_hashes: v.chunk_hashes,
+        rev: v.rev,
+        updated_at: v.updated_at,
+        updated_by: v.updated_by,
+        deleted_at: None,
+    };
+    Ok(stream_drive_node(state, node, q.inline.unwrap_or(false), &headers).await)
+}
+
+async fn drive_version_diff(
+    State(state): State<Arc<AppState>>,
+    Extension(auth): Extension<AuthUser>,
+    Path(space_raw): Path<String>,
+    Query(q): Query<DriveVersionDiffQuery>,
+) -> std::result::Result<Json<serde_json::Value>, ApiError> {
+    let space = resolve_user_space(&state, auth.user_id, &space_raw, false)?;
+    let store = state.store.clone();
+    let diff = tokio::task::spawn_blocking(move || {
+        store.diff_drive_versions(space, &q.path, q.from_rev, q.to_rev)
+    })
+    .await
+    .map_err(ApiError::internal)?
+    .map_err(|e| ApiError::bad_request(e.to_string()))?;
+    Ok(Json(json!(diff)))
+}
+
+async fn drive_version_restore(
+    State(state): State<Arc<AppState>>,
+    Extension(auth): Extension<AuthUser>,
+    Path(space_raw): Path<String>,
+    Json(req): Json<RestoreVersionReq>,
+) -> std::result::Result<Json<serde_json::Value>, ApiError> {
+    let space = resolve_user_space(&state, auth.user_id, &space_raw, true)?;
+    let space_str = space.as_str().to_owned();
+    let store = state.store.clone();
+    let path = req.path.clone();
+    let rev = req.rev;
+    let device = req.device.unwrap_or_else(|| "web".to_owned());
+    let node = tokio::task::spawn_blocking(move || {
+        store.restore_drive_version(space, &path, rev, &device)
+    })
+    .await
+    .map_err(ApiError::internal)?
+    .map_err(|e| ApiError::bad_request(e.to_string()))?;
+    let _ = state.events_tx.send(SseMessage::DriveChanged {
+        space: space_str,
+        rev: node.rev,
+        path: node.path.clone(),
+    });
+    Ok(Json(json!({ "status": "restored", "node": node })))
+}
+
+async fn drive_list_snapshots(
+    State(state): State<Arc<AppState>>,
+    Extension(auth): Extension<AuthUser>,
+    Path(space_raw): Path<String>,
+    Query(q): Query<SnapshotsQuery>,
+) -> std::result::Result<Json<serde_json::Value>, ApiError> {
+    let space = resolve_user_space(&state, auth.user_id, &space_raw, false)?;
+    let store = state.store.clone();
+    let prefix = q.prefix.clone();
+    let limit = q.limit.unwrap_or(25);
+    let (snapshots, timeline, latest_rev) = tokio::task::spawn_blocking(move || {
+        let snapshots = store.list_drive_snapshots(space.clone(), prefix.as_deref())?;
+        let timeline = store.list_drive_timeline(space, prefix.as_deref(), limit)?;
+        let latest_rev = store.latest_drive_rev()?;
+        Ok::<_, anyhow::Error>((snapshots, timeline, latest_rev))
+    })
+    .await
+    .map_err(ApiError::internal)?
+    .map_err(|e| ApiError::bad_request(e.to_string()))?;
+    Ok(Json(json!({
+        "latest_rev": latest_rev,
+        "snapshots": snapshots,
+        "timeline": timeline
+    })))
+}
+
+async fn drive_create_snapshot(
+    State(state): State<Arc<AppState>>,
+    Extension(auth): Extension<AuthUser>,
+    Path(space_raw): Path<String>,
+    Json(req): Json<CreateSnapshotReq>,
+) -> std::result::Result<Json<serde_json::Value>, ApiError> {
+    let space = resolve_user_space(&state, auth.user_id, &space_raw, true)?;
+    let store = state.store.clone();
+    let prefix = req.prefix.unwrap_or_default();
+    let note = req.note.unwrap_or_default();
+    let device = req.device.unwrap_or_else(|| "web".to_owned());
+    let snap = tokio::task::spawn_blocking(move || {
+        store.create_drive_snapshot(space, &prefix, &req.name, &note, &device)
+    })
+    .await
+    .map_err(ApiError::internal)?
+    .map_err(|e| ApiError::bad_request(e.to_string()))?;
+    Ok(Json(json!({ "snapshot": snap })))
+}
+
+async fn drive_delete_snapshot(
+    State(state): State<Arc<AppState>>,
+    Extension(auth): Extension<AuthUser>,
+    Path((space_raw, id)): Path<(String, i64)>,
+) -> std::result::Result<Json<serde_json::Value>, ApiError> {
+    let space = resolve_user_space(&state, auth.user_id, &space_raw, true)?;
+    let store = state.store.clone();
+    let deleted = tokio::task::spawn_blocking(move || store.delete_drive_snapshot(space, id))
+        .await
+        .map_err(ApiError::internal)?
+        .map_err(|e| ApiError::bad_request(e.to_string()))?;
+    Ok(Json(json!({ "deleted": deleted })))
+}
+
+async fn drive_rewind(
+    State(state): State<Arc<AppState>>,
+    Extension(auth): Extension<AuthUser>,
+    Path(space_raw): Path<String>,
+    Json(req): Json<RewindReq>,
+) -> std::result::Result<Json<serde_json::Value>, ApiError> {
+    let dry_run = req.dry_run.unwrap_or(true);
+    let space = resolve_user_space(&state, auth.user_id, &space_raw, !dry_run)?;
+    let space_str = space.as_str().to_owned();
+    let store = state.store.clone();
+    let prefix = req.prefix.clone();
+    let device = req.device.unwrap_or_else(|| "web".to_owned());
+    let res = tokio::task::spawn_blocking(move || {
+        store.rewind_drive(
+            space,
+            prefix.as_deref(),
+            req.target_rev,
+            req.target_ts,
+            dry_run,
+            &device,
+        )
+    })
+    .await
+    .map_err(ApiError::internal)?
+    .map_err(|e| ApiError::bad_request(e.to_string()))?;
+
+    if !res.dry_run && (!res.actions.is_empty()) {
+        let _ = state.events_tx.send(SseMessage::DriveChanged {
+            space: space_str,
+            rev: res.applied_rev,
+            path: res.prefix.clone(),
+        });
+    }
+    Ok(Json(json!(res)))
 }
 
 // ============================================================================

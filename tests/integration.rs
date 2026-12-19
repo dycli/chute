@@ -1673,3 +1673,149 @@ async fn multi_folder_sync_maps_prefixes_and_avoids_local_duplication() {
         "sunset"
     );
 }
+
+#[tokio::test]
+async fn version_history_diff_restore_snapshots_rewind_and_retention() {
+    use chute::drive::Space;
+
+    let srv = spawn_server(2 * 1024 * 1024, None).await;
+    let client = ChuteClient::new(srv.base_url.clone(), srv.token.clone(), "water".into()).unwrap();
+
+    // 1. Seed a folder with two files.
+    let v1 = client
+        .drive_put_bytes(Space::Sync, "docs/plan.md", b"line 1\nline 2\nline 3\n")
+        .await
+        .unwrap();
+    let v1_rev = v1.rev;
+    client
+        .drive_put_bytes(Space::Sync, "docs/keep.txt", b"original keep")
+        .await
+        .unwrap();
+
+    // 2. Save a named checkpoint before messy edits.
+    let snap = client
+        .drive_create_snapshot(Space::Sync, "docs", "clean-state", "before batch edits")
+        .await
+        .unwrap();
+    assert_eq!(snap.name, "clean-state");
+
+    // 3. Make messy edits: overwrite plan.md, delete keep.txt, add junk.txt.
+    client
+        .drive_put_bytes(
+            Space::Sync,
+            "docs/plan.md",
+            b"line 1\nline 2 EDITED\nline 3\nline 4 added\n",
+        )
+        .await
+        .unwrap();
+    client
+        .drive_delete(Space::Sync, "docs/keep.txt", false)
+        .await
+        .unwrap();
+    client
+        .drive_put_bytes(Space::Sync, "docs/junk.txt", b"accidental file")
+        .await
+        .unwrap();
+
+    // 4. Verify per-file version history + unified text diff.
+    let (cur, vers) = client
+        .drive_versions(Space::Sync, "docs/plan.md")
+        .await
+        .unwrap();
+    assert!(cur.is_some());
+    assert_eq!(vers.len(), 1);
+    assert_eq!(vers[0].rev, v1_rev);
+
+    let diff = client
+        .drive_version_diff(Space::Sync, "docs/plan.md", v1_rev, None)
+        .await
+        .unwrap();
+    assert!(diff.is_text);
+    assert_eq!(diff.added, 2);
+    assert_eq!(diff.removed, 1);
+    assert!(diff.diff.contains("-line 2"), "diff={}", diff.diff);
+    assert!(diff.diff.contains("+line 2 EDITED"), "diff={}", diff.diff);
+    assert!(diff.diff.contains("+line 4 added"), "diff={}", diff.diff);
+
+    // 5. Dry-run rewind to snapshot: must preview restore=1, recreate=1, delete=1 without mutating.
+    let preview = client
+        .drive_rewind(Space::Sync, Some("docs"), Some(snap.rev), None, true)
+        .await
+        .unwrap();
+    assert!(preview.dry_run);
+    assert_eq!(preview.restored, 1);
+    assert_eq!(preview.recreated, 1);
+    assert_eq!(preview.deleted, 1);
+    // Still messy because dry_run=true!
+    let messy_bytes = client
+        .drive_download_bytes(Space::Sync, "docs/plan.md")
+        .await
+        .unwrap();
+    assert!(String::from_utf8_lossy(&messy_bytes).contains("EDITED"));
+
+    // 6. Apply rewind to snapshot!
+    let pre_rewind_rev = srv.store.latest_drive_rev().unwrap();
+    let applied = client
+        .drive_rewind(Space::Sync, Some("docs"), Some(snap.rev), None, false)
+        .await
+        .unwrap();
+    assert!(!applied.dry_run);
+    assert_eq!(applied.restored, 1);
+    assert_eq!(applied.recreated, 1);
+    assert_eq!(applied.deleted, 1);
+
+    let restored_plan = client
+        .drive_download_bytes(Space::Sync, "docs/plan.md")
+        .await
+        .unwrap();
+    assert_eq!(restored_plan, b"line 1\nline 2\nline 3\n");
+    let recreated_keep = client
+        .drive_download_bytes(Space::Sync, "docs/keep.txt")
+        .await
+        .unwrap();
+    assert_eq!(recreated_keep, b"original keep");
+    assert!(
+        client
+            .drive_download_bytes(Space::Sync, "docs/junk.txt")
+            .await
+            .is_err(),
+        "junk.txt should be soft-deleted after rewind"
+    );
+
+    // 7. Rewind itself is 100% undoable: rewind forward to `pre_rewind_rev`!
+    let undone = client
+        .drive_rewind(Space::Sync, Some("docs"), Some(pre_rewind_rev), None, false)
+        .await
+        .unwrap();
+    assert_eq!(undone.restored, 1);
+    assert_eq!(undone.recreated, 1);
+    assert_eq!(undone.deleted, 1);
+    let plan_again = client
+        .drive_download_bytes(Space::Sync, "docs/plan.md")
+        .await
+        .unwrap();
+    assert!(String::from_utf8_lossy(&plan_again).contains("EDITED"));
+
+    // 8. Per-file 1-click version restore works too.
+    let restored_node = client
+        .drive_version_restore(Space::Sync, "docs/plan.md", v1_rev)
+        .await
+        .unwrap();
+    assert!(restored_node.rev > pre_rewind_rev);
+    let plan_final = client
+        .drive_download_bytes(Space::Sync, "docs/plan.md")
+        .await
+        .unwrap();
+    assert_eq!(plan_final, b"line 1\nline 2\nline 3\n");
+
+    // 9. Smart retention pruning protects versions pinned by `clean-state` snapshot even far in the future.
+    let far_future = chute::store::unix_now() + 400 * 86_400;
+    let _ = srv.store.gc_drive_and_chunks(far_future).unwrap();
+    assert!(
+        srv.store
+            .get_drive_version(Space::Sync, "docs/plan.md", v1_rev)
+            .unwrap()
+            .is_some(),
+        "snapshot-pinned revision must survive retention pruning"
+    );
+}

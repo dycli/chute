@@ -755,6 +755,228 @@ impl ChuteClient {
         Ok(resp.json().await?)
     }
 
+    pub async fn drive_versions(
+        &self,
+        space: Space,
+        path: &str,
+    ) -> Result<(Option<DriveNode>, Vec<crate::drive::DriveVersion>)> {
+        #[derive(Deserialize)]
+        struct Resp {
+            current: Option<DriveNode>,
+            versions: Vec<crate::drive::DriveVersion>,
+        }
+        let resp = self
+            .http
+            .get(format!(
+                "{}/api/drive/{}/versions",
+                self.base_url,
+                space.as_str()
+            ))
+            .header(AUTHORIZATION, self.bearer())
+            .query(&[("path", path)])
+            .send()
+            .await?;
+        let resp = check_status(resp).await?;
+        let body: Resp = resp.json().await?;
+        Ok((body.current, body.versions))
+    }
+
+    pub async fn drive_version_diff(
+        &self,
+        space: Space,
+        path: &str,
+        from_rev: i64,
+        to_rev: Option<i64>,
+    ) -> Result<crate::drive::DriveDiffResult> {
+        let mut params = vec![
+            ("path", path.to_owned()),
+            ("from_rev", from_rev.to_string()),
+        ];
+        if let Some(tr) = to_rev {
+            params.push(("to_rev", tr.to_string()));
+        }
+        let resp = self
+            .http
+            .get(format!(
+                "{}/api/drive/{}/versions/diff",
+                self.base_url,
+                space.as_str()
+            ))
+            .header(AUTHORIZATION, self.bearer())
+            .query(&params)
+            .send()
+            .await?;
+        let resp = check_status(resp).await?;
+        Ok(resp.json().await?)
+    }
+
+    pub async fn drive_version_restore(
+        &self,
+        space: Space,
+        path: &str,
+        rev: i64,
+    ) -> Result<DriveNode> {
+        #[derive(Deserialize)]
+        struct Resp {
+            node: DriveNode,
+        }
+        let resp = self
+            .http
+            .post(format!(
+                "{}/api/drive/{}/versions/restore",
+                self.base_url,
+                space.as_str()
+            ))
+            .header(AUTHORIZATION, self.bearer())
+            .json(&json!({
+                "path": path,
+                "rev": rev,
+                "device": self.device,
+            }))
+            .send()
+            .await?;
+        let resp = check_status(resp).await?;
+        let body: Resp = resp.json().await?;
+        Ok(body.node)
+    }
+
+    pub async fn drive_restore_trash(&self, space: Space, path: &str) -> Result<bool> {
+        #[derive(Deserialize)]
+        struct Resp {
+            restored: bool,
+        }
+        let resp = self
+            .http
+            .post(format!(
+                "{}/api/drive/{}/restore",
+                self.base_url,
+                space.as_str()
+            ))
+            .header(AUTHORIZATION, self.bearer())
+            .json(&json!({
+                "path": path,
+                "device": self.device,
+            }))
+            .send()
+            .await?;
+        let resp = check_status(resp).await?;
+        let body: Resp = resp.json().await?;
+        Ok(body.restored)
+    }
+
+    pub async fn drive_list_snapshots(
+        &self,
+        space: Space,
+        prefix: Option<&str>,
+    ) -> Result<(
+        i64,
+        Vec<crate::drive::DriveSnapshot>,
+        Vec<crate::drive::TimelinePoint>,
+    )> {
+        #[derive(Deserialize)]
+        struct Resp {
+            latest_rev: i64,
+            snapshots: Vec<crate::drive::DriveSnapshot>,
+            timeline: Vec<crate::drive::TimelinePoint>,
+        }
+        let mut req = self
+            .http
+            .get(format!(
+                "{}/api/drive/{}/snapshots",
+                self.base_url,
+                space.as_str()
+            ))
+            .header(AUTHORIZATION, self.bearer());
+        if let Some(p) = prefix.filter(|s| !s.is_empty()) {
+            req = req.query(&[("prefix", p)]);
+        }
+        let resp = check_status(req.send().await?).await?;
+        let body: Resp = resp.json().await?;
+        Ok((body.latest_rev, body.snapshots, body.timeline))
+    }
+
+    pub async fn drive_create_snapshot(
+        &self,
+        space: Space,
+        prefix: &str,
+        name: &str,
+        note: &str,
+    ) -> Result<crate::drive::DriveSnapshot> {
+        #[derive(Deserialize)]
+        struct Resp {
+            snapshot: crate::drive::DriveSnapshot,
+        }
+        let resp = self
+            .http
+            .post(format!(
+                "{}/api/drive/{}/snapshots",
+                self.base_url,
+                space.as_str()
+            ))
+            .header(AUTHORIZATION, self.bearer())
+            .json(&json!({
+                "name": name,
+                "prefix": prefix,
+                "note": note,
+                "device": self.device,
+            }))
+            .send()
+            .await?;
+        let resp = check_status(resp).await?;
+        let body: Resp = resp.json().await?;
+        Ok(body.snapshot)
+    }
+
+    pub async fn drive_delete_snapshot(&self, space: Space, id: i64) -> Result<bool> {
+        #[derive(Deserialize)]
+        struct Resp {
+            deleted: bool,
+        }
+        let resp = self
+            .http
+            .delete(format!(
+                "{}/api/drive/{}/snapshots/{}",
+                self.base_url,
+                space.as_str(),
+                id
+            ))
+            .header(AUTHORIZATION, self.bearer())
+            .send()
+            .await?;
+        let resp = check_status(resp).await?;
+        let body: Resp = resp.json().await?;
+        Ok(body.deleted)
+    }
+
+    pub async fn drive_rewind(
+        &self,
+        space: Space,
+        prefix: Option<&str>,
+        target_rev: Option<i64>,
+        target_ts: Option<i64>,
+        dry_run: bool,
+    ) -> Result<crate::drive::RewindResult> {
+        let resp = self
+            .http
+            .post(format!(
+                "{}/api/drive/{}/rewind",
+                self.base_url,
+                space.as_str()
+            ))
+            .header(AUTHORIZATION, self.bearer())
+            .json(&json!({
+                "prefix": prefix,
+                "target_rev": target_rev,
+                "target_ts": target_ts,
+                "dry_run": dry_run,
+                "device": self.device,
+            }))
+            .send()
+            .await?;
+        let resp = check_status(resp).await?;
+        Ok(resp.json().await?)
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub async fn create_share(
         &self,

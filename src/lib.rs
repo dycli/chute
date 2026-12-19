@@ -29,7 +29,10 @@ pub use accounts::{AuthUser, SharedSpaceInfo, TailscaleWhoIs, UserRecord};
 pub use client::ChuteClient;
 pub use config::Config;
 pub use crypto::ChunkCipher;
-pub use drive::{DriveNode, ShareRecord, Space, UploadRequestRecord};
+pub use drive::{
+    DriveDiffResult, DriveNode, DriveSnapshot, DriveVersion, RewindAction, RewindResult,
+    ShareRecord, Space, TimelinePoint, UploadRequestRecord,
+};
 pub use public_share::{build_public_router, public_routes};
 pub use server::{AppState, SseMessage, build_router};
 pub use store::{ItemMeta, Store};
