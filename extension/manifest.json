@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Chute Vault",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "description": "Zero-knowledge autofill for passwords, 2FA, credit cards, API keys, passkeys, and JIT AI agent approvals powered by Chute.",
   "permissions": [
     "storage",
@@ -33,13 +33,12 @@
     }
   },
   "background": {
-    "service_worker": "background.js",
-    "type": "module"
+    "service_worker": "sw.js"
   },
   "content_scripts": [
     {
       "matches": ["https://*/*", "http://*/*"],
-      "js": ["content.js"],
+      "js": ["compat.js", "content.js"],
       "run_at": "document_idle",
       "all_frames": false
     }

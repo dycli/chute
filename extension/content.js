@@ -167,7 +167,8 @@
         form.querySelector('input[autocomplete="username"]') ||
         form.querySelector('input[type="text"]');
       try {
-        chrome.runtime.sendMessage({
+        const runtime = (globalThis.browser || globalThis.chrome)?.runtime;
+        runtime?.sendMessage({
           type: 'CAPTURE_SUBMIT',
           username: userEl ? userEl.value.trim() : '',
           password: pw.value,
@@ -177,7 +178,10 @@
     true
   );
 
-  chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
+  const extRaw = typeof globalThis.browser !== 'undefined' ? globalThis.browser : globalThis.chrome;
+  const isPromiseRuntime = typeof globalThis.browser !== 'undefined' && globalThis.browser === extRaw;
+  extRaw.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
+    let reply = null;
     if (msg.type === 'CHUTE_FILL_LOGIN') {
       const { username, password, otp } = findLoginFields();
       let count = 0;
@@ -191,11 +195,8 @@
         if (setReactSafeValue(otp, msg.totp)) count++;
       }
       if (count > 0) showMiniToast(`Chute filled ${count} field${count > 1 ? 's' : ''}`);
-      sendResponse({ filled: count > 0, count });
-      return true;
-    }
-
-    if (msg.type === 'CHUTE_FILL_CARD') {
+      reply = { filled: count > 0, count };
+    } else if (msg.type === 'CHUTE_FILL_CARD') {
       const f = findCardFields();
       let count = 0;
       if (f.name && msg.cardholder && setReactSafeValue(f.name, msg.cardholder)) count++;
@@ -209,11 +210,8 @@
       }
       if (f.cvv && msg.cvv && setReactSafeValue(f.cvv, msg.cvv)) count++;
       if (count > 0) showMiniToast(`Chute filled card (${count} fields)`);
-      sendResponse({ filled: count > 0, count });
-      return true;
-    }
-
-    if (msg.type === 'CHUTE_INSERT_GENERATED') {
+      reply = { filled: count > 0, count };
+    } else if (msg.type === 'CHUTE_INSERT_GENERATED') {
       const active = document.activeElement;
       if (active && active.tagName === 'INPUT' && isVisible(active)) {
         setReactSafeValue(active, msg.password);
@@ -222,18 +220,18 @@
         navigator.clipboard?.writeText(msg.password).catch(() => {});
         showMiniToast('Copied generated password');
       }
-      sendResponse({ ok: true });
-      return true;
-    }
-
-    if (msg.type === 'CHUTE_PROBE_PAGE') {
+      reply = { ok: true };
+    } else if (msg.type === 'CHUTE_PROBE_PAGE') {
       const login = findLoginFields();
       const card = findCardFields();
-      sendResponse({
+      reply = {
         hasLogin: Boolean(login.password || login.username || login.otp),
         hasCard: Boolean(card.number || card.cvv),
-      });
-      return true;
+      };
     }
+    if (reply === null) return;
+    if (isPromiseRuntime) return Promise.resolve(reply);
+    sendResponse(reply);
+    return true;
   });
 })();

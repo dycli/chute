@@ -18,18 +18,12 @@ let state = {
   captured: null,
 };
 
-function send(msg) {
-  return new Promise((resolve, reject) => {
-    chrome.runtime.sendMessage(msg, (resp) => {
-      if (chrome.runtime.lastError) {
-        reject(new Error(chrome.runtime.lastError.message));
-      } else if (!resp || !resp.ok) {
-        reject(new Error((resp && resp.error) || 'Request failed'));
-      } else {
-        resolve(resp);
-      }
-    });
-  });
+async function send(msg) {
+  const resp = await globalThis.ChuteCompat.runtimeSendMessage(msg);
+  if (!resp || !resp.ok) {
+    throw new Error((resp && resp.error) || 'Request failed');
+  }
+  return resp;
 }
 
 let toastTimer = null;
@@ -304,7 +298,8 @@ function renderUnlocked() {
 }
 
 async function bootstrap() {
-  const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
+  const tabs = await globalThis.ChuteCompat.tabsQuery({ active: true, currentWindow: true });
+  const tab = tabs && tabs[0];
   if (tab) {
     state.tabId = tab.id;
     state.tabUrl = tab.url || '';
@@ -439,8 +434,8 @@ $('genPwBtn').onclick = async () => {
   await copySecret(res.password, '24-char password');
 };
 
-$('openWebBtn').onclick = () => chrome.tabs.create({ url: state.serverUrl });
-$('openWebCreateBtn').onclick = () => chrome.tabs.create({ url: state.serverUrl });
+$('openWebBtn').onclick = () => globalThis.ChuteCompat.tabsCreate({ url: state.serverUrl });
+$('openWebCreateBtn').onclick = () => globalThis.ChuteCompat.tabsCreate({ url: state.serverUrl });
 
 $('addLoginBtn').onclick = () => {
   $('qsTitle').value = state.tabDomain || '';
