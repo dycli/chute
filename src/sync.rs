@@ -1,5 +1,5 @@
 //! Battery-friendly, event-driven, self-correcting 3-way hub-and-spoke sync daemon
-//! for Chute's `sync` basket (`~/Chute/Sync`).
+//! for Chute's `sync` basket (`~/chute`).
 //!
 //! Design invariants:
 //! - Zero tight polling: kernel `notify` (inotify/FSEvents) wakes on local edits; SSE wakes on remote edits.

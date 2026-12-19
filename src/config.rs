@@ -93,6 +93,7 @@ impl Config {
 
         let sync_dir = non_empty(env.get("CHUTE_SYNC_DIR"))
             .or_else(|| non_empty(file_cfg.sync_dir.as_ref()))
+            .or_else(|| non_empty(env.get("CHUTE_DEFAULT_SYNC_DIR")))
             .map(|p| expand_tilde(&p, home.as_deref()));
 
         let data_dir = non_empty(env.get("CHUTE_DATA_DIR"))

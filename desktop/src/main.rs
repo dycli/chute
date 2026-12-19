@@ -35,6 +35,7 @@ pub struct Ui {
     pub drop_items: Vec<ItemMeta>,
 
     pub active_drive_space: String,
+    pub sync_dir: std::path::PathBuf,
     pub drive_prefix: String,
     pub drive_search: TextEdit,
     pub drive_nodes: Vec<DriveNode>,
@@ -59,6 +60,7 @@ impl Ui {
         let opaque = std::env::args().any(|a| a == "--opaque");
         let (tx, rx) = mpsc::channel();
         let backend = Arc::new(Backend::new(tx));
+        let sync_dir = backend.sync_dir.clone();
         Self {
             tab: if quick { Tab::Vault } else { Tab::Drop },
             quick_mode: quick,
@@ -69,6 +71,7 @@ impl Ui {
             drop_search: TextEdit::new(""),
             drop_items: Vec::new(),
             active_drive_space: "sync".into(),
+            sync_dir,
             drive_prefix: String::new(),
             drive_search: TextEdit::new(""),
             drive_nodes: Vec::new(),
@@ -206,6 +209,21 @@ impl Ui {
         );
     }
 
+    pub fn pick_sync_folder(&self) {
+        let backend = self.backend.clone();
+        self.backend.rt.spawn(async move {
+            if let Ok(Some(path)) = rune::FileDialogs::native()
+                .open_folder(rune::FileDialogOptions::default())
+                .await
+            {
+                match backend::save_sync_dir_config(&path) {
+                    Ok(()) => backend.send(Update::SyncDirUpdated(path)),
+                    Err(e) => backend.send(Update::Error(format!("Could not save folder: {e}"))),
+                }
+            }
+        });
+    }
+
     pub fn pick_and_upload_drive(&self) {
         let backend = self.backend.clone();
         let space = self.active_drive_space.clone();
@@ -306,6 +324,11 @@ fn poll(ui: &mut Ui, clock: f64, tx: &mut Tx) -> bool {
                 }
             }
             Update::VaultItemsRefreshed(Err(e)) => ui.set_error(format!("Vault sync: {e}")),
+            Update::SyncDirUpdated(dir) => {
+                let label = dir.display().to_string();
+                ui.sync_dir = dir;
+                ui.set_toast(format!("Sync folder set to {label}"));
+            }
             Update::Toast(m) => ui.set_toast(m),
             Update::Error(e) => ui.set_error(e),
         }

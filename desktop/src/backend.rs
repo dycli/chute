@@ -159,6 +159,7 @@ pub enum Update {
     ApprovalsLoaded(Vec<VaultApprovalRecord>),
     VaultUnlocked(Result<Box<UnlockedVault>, String>),
     VaultItemsRefreshed(Result<Vec<DecryptedVaultItem>, String>),
+    SyncDirUpdated(PathBuf),
     Toast(String),
     Error(String),
 }
@@ -185,7 +186,7 @@ impl Backend {
         let home = std::env::var_os("HOME")
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from("."));
-        let default_sync = home.join("Chute").join("Sync");
+        let default_sync = home.join("chute");
         let (url, token, device, sync_dir, downloads_dir) = match Config::load() {
             Ok(cfg) => (
                 cfg.url,
@@ -965,6 +966,60 @@ pub fn format_size(bytes: u64) -> String {
     } else {
         format!("{:.2} GB", b / (1024.0 * 1024.0 * 1024.0))
     }
+}
+
+pub fn save_sync_dir_config(dir: &Path) -> Result<()> {
+    let cfg_dir = std::env::var_os("XDG_CONFIG_HOME")
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            std::env::var_os("HOME")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from("."))
+                .join(".config")
+        })
+        .join("chute");
+    std::fs::create_dir_all(&cfg_dir)?;
+    std::fs::create_dir_all(dir)?;
+    let cfg_path = cfg_dir.join("config.toml");
+
+    let existing = std::fs::read_to_string(&cfg_path).unwrap_or_default();
+    let escaped = dir
+        .to_string_lossy()
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"");
+    let new_line = format!("sync_dir = \"{escaped}\"");
+    let mut found = false;
+    let mut out_lines: Vec<String> = existing
+        .lines()
+        .map(|line| {
+            if line.trim_start().starts_with("sync_dir") && line.contains('=') {
+                found = true;
+                new_line.clone()
+            } else {
+                line.to_owned()
+            }
+        })
+        .collect();
+    if !found {
+        out_lines.push(new_line);
+    }
+    let mut content = out_lines.join("\n");
+    if !content.ends_with('\n') {
+        content.push('\n');
+    }
+    std::fs::write(&cfg_path, content)?;
+
+    #[cfg(target_os = "linux")]
+    {
+        let _ = Command::new("systemctl")
+            .args(["--user", "try-restart", "chute-watch.service"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn();
+    }
+    Ok(())
 }
 
 pub fn count_local_sync_files(dir: &Path) -> usize {

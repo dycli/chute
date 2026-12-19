@@ -394,8 +394,8 @@ fn drop_view(s: &Ui, t: &Theme) -> El {
 
 fn drive_view(s: &Ui, t: &Theme, is_crate: bool) -> El {
     let space_key = s.active_drive_space.clone();
-    let sync_dir_str = s.backend.sync_dir.display().to_string();
-    let local_count = backend::count_local_sync_files(&s.backend.sync_dir);
+    let sync_dir_str = s.sync_dir.display().to_string();
+    let local_count = backend::count_local_sync_files(&s.sync_dir);
 
     let top_banner = row()
         .w_full()
@@ -433,7 +433,14 @@ fn drive_view(s: &Ui, t: &Theme, is_crate: bool) -> El {
             row()
                 .gap(6.0)
                 .child(
-                    Button::new("Open Sync Folder")
+                    Button::new("Choose Folder")
+                        .variant(ButtonVariant::Outline)
+                        .on_press(|u: &mut Ui| u.pick_sync_folder())
+                        .build(&t.kit)
+                        .key("choose-sync-folder"),
+                )
+                .child(
+                    Button::new("Open Folder")
                         .variant(ButtonVariant::Outline)
                         .on_press(move |_: &mut Ui| backend::open_external(&sync_dir_str))
                         .build(&t.kit),

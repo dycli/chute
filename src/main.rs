@@ -33,7 +33,7 @@ enum Command {
     Watch,
     /// Run the event-driven 3-way Sync folder daemon (or a single pass with --once)
     Sync {
-        /// Local folder to sync (overrides CHUTE_SYNC_DIR; defaults to ~/Chute/Sync)
+        /// Local folder to sync (overrides CHUTE_SYNC_DIR; defaults to ~/chute)
         #[arg(short, long)]
         dir: Option<PathBuf>,
         /// Run a single 3-way reconciliation pass and exit
@@ -824,8 +824,8 @@ fn build_client(config: &Config) -> Result<ChuteClient> {
 fn default_sync_dir() -> PathBuf {
     std::env::var_os("HOME")
         .map(PathBuf::from)
-        .map(|h| h.join("Chute").join("Sync"))
-        .unwrap_or_else(|| PathBuf::from("Chute/Sync"))
+        .map(|h| h.join("chute"))
+        .unwrap_or_else(|| PathBuf::from("chute"))
 }
 
 fn parse_spec(spec: &str) -> Result<(Space, String)> {
