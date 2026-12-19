@@ -24,6 +24,8 @@
     lastSyncedAt: 0,
     pendingApprovals: [],
     lastCapturedLogin: null,
+    updateCheckAt: 0,
+    updateAvailable: null,
     user: null,
     authMethod: null,
   };
@@ -248,6 +250,34 @@
     } catch (_) {
       return [];
     }
+  }
+
+  function isNewerSemver(remote, local) {
+    const r = String(remote || '').split('.').map((n) => parseInt(n, 10) || 0);
+    const l = String(local || '').split('.').map((n) => parseInt(n, 10) || 0);
+    for (let i = 0; i < Math.max(r.length, l.length); i++) {
+      if ((r[i] || 0) > (l[i] || 0)) return true;
+      if ((r[i] || 0) < (l[i] || 0)) return false;
+    }
+    return false;
+  }
+
+  async function checkExtensionUpdate() {
+    if (Date.now() - (mem.updateCheckAt || 0) < 10 * 60 * 1000) return mem.updateAvailable;
+    mem.updateCheckAt = Date.now();
+    try {
+      const localVer = api.raw.runtime?.getManifest?.()?.version || '0.0.0';
+      const res = await apiFetch('/extension/version.json');
+      if (!res.ok) return mem.updateAvailable;
+      const data = await res.json();
+      if (data && data.version && isNewerSemver(data.version, localVer)) {
+        const { serverUrl } = await getSettings();
+        mem.updateAvailable = { version: data.version, url: `${serverUrl}/extension/` };
+      } else {
+        mem.updateAvailable = null;
+      }
+    } catch (_) {}
+    return mem.updateAvailable;
   }
 
   async function updateBadge() {
@@ -500,6 +530,7 @@
         if (status.authenticated) {
           await fetchPendingApprovals();
         }
+        const updateAvailable = await checkExtensionUpdate();
         return {
           ok: true,
           unlocked: mem.unlocked,
@@ -509,6 +540,7 @@
           user: mem.user,
           authMethod: mem.authMethod,
           settings,
+          updateAvailable,
           pendingApprovals: mem.pendingApprovals,
           vaults: mem.vaults.map((v) => ({ id: v.id, name: v.name, kind: v.kind })),
           itemCount: mem.items.length,

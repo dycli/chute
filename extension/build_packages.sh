@@ -39,3 +39,20 @@ with zipfile.ZipFile(dst, 'w', zipfile.ZIP_DEFLATED) as zf:
 
 build_pkg manifest.firefox.json dist/chute-vault-ladybird-firefox.xpi
 build_pkg manifest.json dist/chute-vault-chromium.zip
+
+VERSION=$(python3 -c "import json; print(json.load(open('manifest.json'))['version'])")
+node ./pack_crx3.mjs dist/chute-vault-chromium.zip dist/chute-vault-ladybird-firefox.xpi "$VERSION" dist
+
+pub_dir="${CHUTE_EXT_PUBLISH_DIR:-/var/lib/chute-extension}"
+if [ -d "$pub_dir" ] && [ -w "$pub_dir" ]; then
+  install -m 0644 dist/chute-vault.crx "$pub_dir/chute-vault.crx"
+  install -m 0644 "dist/chute-vault-${VERSION}.crx" "$pub_dir/chute-vault-${VERSION}.crx"
+  install -m 0644 dist/chute-vault-chromium.zip "$pub_dir/chute-vault-chromium.zip"
+  install -m 0644 dist/chute-vault-ladybird-firefox.xpi "$pub_dir/chute-vault-ladybird-firefox.xpi"
+  install -m 0644 "dist/chute-vault-${VERSION}.xpi" "$pub_dir/chute-vault-${VERSION}.xpi"
+  install -m 0644 dist/update.xml "$pub_dir/update.xml"
+  install -m 0644 dist/updates.json "$pub_dir/updates.json"
+  install -m 0644 dist/version.json "$pub_dir/version.json"
+  install -m 0644 dist/extension-id.txt "$pub_dir/extension-id.txt"
+  echo "published extension artifacts to $pub_dir"
+fi

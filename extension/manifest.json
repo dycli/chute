@@ -2,6 +2,7 @@
   "manifest_version": 3,
   "name": "Chute Vault",
   "version": "0.3.2",
+  "update_url": "https://chute.su.is/extension/update.xml",
   "description": "Zero-knowledge autofill for passwords, 2FA, credit cards, API keys, passkeys, and JIT AI agent approvals powered by Chute.",
   "permissions": [
     "storage",

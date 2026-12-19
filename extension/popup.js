@@ -327,6 +327,14 @@ async function bootstrap() {
 
   $('lockBtn').classList.toggle('hidden', !st.unlocked);
   $('refreshBtn').classList.toggle('hidden', !st.authenticated);
+  if (st.updateAvailable && st.updateAvailable.version) {
+    $('updateBtn').textContent = `v${st.updateAvailable.version}`;
+    $('updateBtn').title = `Update available: v${st.updateAvailable.version} — open extension updates`;
+    $('updateBtn').onclick = () => globalThis.ChuteCompat.tabsCreate({ url: st.updateAvailable.url });
+    $('updateBtn').classList.remove('hidden');
+  } else {
+    $('updateBtn').classList.add('hidden');
+  }
   $('settingsView').classList.add('hidden');
   renderApprovals();
 

@@ -6,7 +6,8 @@
   "browser_specific_settings": {
     "gecko": {
       "id": "chute-vault@su.is",
-      "strict_min_version": "109.0"
+      "strict_min_version": "109.0",
+      "update_url": "https://chute.su.is/extension/updates.json"
     }
   },
   "permissions": [
