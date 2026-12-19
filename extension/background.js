@@ -21,6 +21,7 @@
     vaults: [],
     vaultKeys: new Map(), // vault_id -> CryptoKey
     items: [],            // [{ vault_id, vault_name, env, data }]
+    lastSyncedAt: 0,
     pendingApprovals: [],
     lastCapturedLogin: null,
     user: null,
@@ -62,6 +63,7 @@
       'vaults',
       'vaultKeysB64',
       'items',
+      'lastSyncedAt',
       'user',
       'authMethod',
     ]);
@@ -81,6 +83,7 @@
       }
     }
     mem.items = s.items || [];
+    mem.lastSyncedAt = s.lastSyncedAt || 0;
     mem.user = s.user || null;
     mem.authMethod = s.authMethod || null;
     return true;
@@ -96,17 +99,25 @@
     for (const [vid, key] of mem.vaultKeys.entries()) {
       vaultKeysB64[vid] = await C.exportRawKeyB64(key);
     }
-    await api.storageSessionSet({
+    const basePayload = {
       unlocked: true,
       masterKeyB64: await C.exportRawKeyB64(mem.masterKey),
       privPkcs8B64: C.b64Enc(mem.privPkcs8),
       profile: mem.profile,
       vaults: mem.vaults,
       vaultKeysB64,
-      items: mem.items,
+      lastSyncedAt: mem.lastSyncedAt,
       user: mem.user,
       authMethod: mem.authMethod,
-    });
+    };
+    try {
+      await api.storageSessionSet({ ...basePayload, items: mem.items });
+    } catch (_) {
+      // Fallback if vault exceeds storage.session quota: keep keys in session and re-fetch items on wake.
+      try {
+        await api.storageSessionSet({ ...basePayload, items: [], lastSyncedAt: 0 });
+      } catch (_) {}
+    }
   }
 
   async function lockVault() {
@@ -118,6 +129,7 @@
       vaults: [],
       vaultKeys: new Map(),
       items: [],
+      lastSyncedAt: 0,
       pendingApprovals: [],
       lastCapturedLogin: null,
       user: mem.user,
@@ -185,8 +197,18 @@
       }
     }
     mem.items = allItems;
+    mem.lastSyncedAt = Date.now();
     await persistToSession();
     await fetchPendingApprovals();
+  }
+
+  async function ensureFreshItems(maxAgeMs = 15_000) {
+    if (!mem.unlocked) return;
+    if (!mem.items.length || Date.now() - (mem.lastSyncedAt || 0) > maxAgeMs) {
+      try {
+        await loadAllVaultsAndItems();
+      } catch (_) {}
+    }
   }
 
   async function unlockWithPassword(password) {
@@ -308,7 +330,7 @@
     return true;
   }
 
-  async function saveNewItem({ vaultId, kind, payload, agentPolicy = 'never' }) {
+  async function saveNewItem({ vaultId, existingId = null, kind, payload, agentPolicy = 'never' }) {
     await hydrateFromSession();
     if (!mem.unlocked) throw new Error('Vault is locked');
     const vid = vaultId || (mem.vaults[0] && mem.vaults[0].id);
@@ -317,7 +339,7 @@
     if (!key) throw new Error('Vault key not loaded');
 
     const { deviceName } = await getSettings();
-    const id = 'vi_' + C.b64Enc(crypto.getRandomValues(new Uint8Array(9))).replace(/[+/=]/g, 'x');
+    const id = existingId || ('vi_' + C.b64Enc(crypto.getRandomValues(new Uint8Array(9))).replace(/[+/=]/g, 'x'));
     const fullPayload = { ...payload, kind };
     const enc = await C.aesEncrypt(key, `${vid}:${id}`, new TextEncoder().encode(JSON.stringify(fullPayload)));
     const envKeys = fullPayload.env_map ? Object.keys(fullPayload.env_map) : [];
@@ -343,29 +365,38 @@
   }
 
   function matchItemsForUrl(tabUrl) {
-    const logins = [];
+    const strictLogins = [];
+    const titleLogins = [];
     const passkeys = [];
     const cards = [];
     for (const item of mem.items) {
-      if (item.env.kind === 'login' && item.data.url && C.urlMatchesOrigin(item.data.url, tabUrl)) {
-        logins.push(item);
-      } else if (item.env.kind === 'passkey' && item.data.rp_id && C.urlMatchesOrigin(item.data.rp_id, tabUrl)) {
-        passkeys.push(item);
+      if (item.env.kind === 'login') {
+        const m = C.matchLoginForUrl(item.data, tabUrl);
+        if (m.matched) {
+          if (m.via === 'url') strictLogins.push(item);
+          else titleLogins.push(item);
+        }
+      } else if (item.env.kind === 'passkey') {
+        if ((item.data.rp_id && C.urlMatchesOrigin(item.data.rp_id, tabUrl)) ||
+            (!item.data.rp_id && C.matchLoginForUrl(item.data, tabUrl).matched)) {
+          passkeys.push(item);
+        }
       } else if (item.env.kind === 'card') {
         cards.push(item);
       }
     }
-    return { logins, passkeys, cards };
+    return { logins: [...strictLogins, ...titleLogins], strictLogins, passkeys, cards };
   }
 
-  async function fillLoginInTab(tabId, tabUrl, itemId) {
+  async function fillLoginInTab(tabId, tabUrl, itemId, { allowManual = false } = {}) {
     await hydrateFromSession();
     if (!mem.unlocked) throw new Error('Vault is locked');
     const found = mem.items.find((x) => x.env.id === itemId && x.env.kind === 'login');
     if (!found) throw new Error('Login not found');
 
-    if (found.data.url && !C.urlMatchesOrigin(found.data.url, tabUrl)) {
-      throw new Error(`Origin mismatch: item belongs to ${found.data.url}, refusing autofill on this page.`);
+    const match = C.matchLoginForUrl(found.data, tabUrl);
+    if (!allowManual && !match.matched) {
+      throw new Error(`Origin mismatch: item belongs to ${found.data.url || found.data.title}, refusing autofill on this page.`);
     }
 
     let totpCode = '';
@@ -374,13 +405,20 @@
       if (t) totpCode = t.raw;
     }
 
-    const resp = await api.tabsSendMessage(tabId, {
-      type: 'CHUTE_FILL_LOGIN',
-      username: found.data.username || '',
-      password: found.data.password || '',
-      totp: totpCode,
-    });
-    return resp || { filled: false };
+    try {
+      const resp = await api.tabsSendMessage(tabId, {
+        type: 'CHUTE_FILL_LOGIN',
+        username: found.data.username || '',
+        password: found.data.password || '',
+        totp: totpCode,
+      });
+      return resp || { filled: false };
+    } catch (err) {
+      if (/receiving end does not exist/i.test(String(err && err.message || err))) {
+        throw new Error('Reload this tab once so Chute can attach to it.');
+      }
+      throw err;
+    }
   }
 
   async function fillCardInTab(tabId, itemId) {
@@ -442,6 +480,7 @@
           await api.openPopup();
           return;
         }
+        await ensureFreshItems(30_000);
         const { logins } = matchItemsForUrl(tab.url);
         if (logins.length === 1) {
           try { await fillLoginInTab(tab.id, tab.url, logins[0].env.id); } catch (_) {}
@@ -506,6 +545,7 @@
 
       case 'GET_FOR_TAB': {
         await hydrateFromSession();
+        if (mem.unlocked) await ensureFreshItems(15_000);
         const tabUrl = msg.tabUrl || '';
         let tabDomain = '';
         if (tabUrl) {
@@ -525,7 +565,9 @@
       }
 
       case 'FILL_LOGIN': {
-        const res = await fillLoginInTab(msg.tabId, msg.tabUrl, msg.itemId);
+        const res = await fillLoginInTab(msg.tabId, msg.tabUrl, msg.itemId, {
+          allowManual: Boolean(msg.allowManual),
+        });
         return { ok: true, ...res };
       }
 
@@ -589,19 +631,279 @@
 
       case 'CAPTURE_SUBMIT': {
         if (sender && sender.tab && sender.tab.url && msg.password) {
+          await hydrateFromSession();
+          const tabUrl = sender.tab.url;
+          let domain = '';
+          try { domain = C.extractRegistrableDomain(new URL(tabUrl).hostname); } catch (_) {}
+          const username = (msg.username || '').trim();
+          const password = String(msg.password || '');
+
+          let action = 'create';
+          let existingId = null;
+          let existingVaultId = null;
+          let existingData = null;
+          if (mem.unlocked) {
+            const { logins } = matchItemsForUrl(tabUrl);
+            const exact = logins.find(
+              (x) => (x.data.username || '').trim().toLowerCase() === username.toLowerCase() &&
+                (x.data.password || '') === password
+            );
+            if (exact) {
+              return { ok: true, shouldPrompt: false, reason: 'already_saved' };
+            }
+            const sameUser = username
+              ? logins.find((x) => (x.data.username || '').trim().toLowerCase() === username.toLowerCase())
+              : (logins.length === 1 ? logins[0] : null);
+            if (sameUser) {
+              action = 'update';
+              existingId = sameUser.env.id;
+              existingVaultId = sameUser.vault_id;
+              existingData = sameUser.data;
+            }
+          }
+
           const cap = {
-            url: sender.tab.url,
-            title: sender.tab.title || '',
-            username: msg.username || '',
-            password: msg.password || '',
+            url: tabUrl,
+            domain,
+            title: (existingData && existingData.title) || domain || sender.tab.title || 'Login',
+            username,
+            password,
+            action,
+            existingId,
+            existingVaultId,
+            tabId: sender.tab.id,
             ts: Date.now(),
           };
           mem.lastCapturedLogin = cap;
           if (api.hasSessionStorage) {
-            await api.storageSessionSet({ lastCapturedLogin: cap });
+            try { await api.storageSessionSet({ lastCapturedLogin: cap }); } catch (_) {}
+          }
+          return {
+            ok: true,
+            shouldPrompt: mem.unlocked,
+            captured: {
+              url: cap.url,
+              domain: cap.domain,
+              title: cap.title,
+              username: cap.username,
+              action: cap.action,
+            },
+          };
+        }
+        return { ok: true, shouldPrompt: false };
+      }
+
+      case 'GET_PENDING_SAVE': {
+        await hydrateFromSession();
+        let c = mem.lastCapturedLogin;
+        if (!c && api.hasSessionStorage) {
+          const s = await api.storageSessionGet('lastCapturedLogin');
+          c = s.lastCapturedLogin || null;
+        }
+        if (!c || !mem.unlocked || Date.now() - c.ts > 2 * 60 * 1000) {
+          return { ok: true, pending: null };
+        }
+        const tabUrl = (sender && sender.tab && sender.tab.url) || '';
+        const sameDomain = tabUrl && c.url && C.urlMatchesOrigin(c.url, tabUrl);
+        if (!sameDomain) return { ok: true, pending: null };
+        return {
+          ok: true,
+          pending: {
+            url: c.url,
+            domain: c.domain,
+            title: c.title,
+            username: c.username,
+            action: c.action || 'create',
+          },
+        };
+      }
+
+      case 'SAVE_PENDING_LOGIN': {
+        await hydrateFromSession();
+        if (!mem.unlocked) throw new Error('Vault is locked');
+        let c = mem.lastCapturedLogin;
+        if (!c && api.hasSessionStorage) {
+          const s = await api.storageSessionGet('lastCapturedLogin');
+          c = s.lastCapturedLogin || null;
+        }
+        if (!c) throw new Error('No pending login to save');
+        let baseData = {
+          title: c.title || c.domain || 'Login',
+          username: c.username || '',
+          password: c.password || '',
+          url: c.url || '',
+          totp: '',
+          notes: '',
+        };
+        if (c.action === 'update' && c.existingId) {
+          const ex = mem.items.find((x) => x.env.id === c.existingId);
+          if (ex && ex.data) {
+            baseData = {
+              ...ex.data,
+              username: c.username || ex.data.username || '',
+              password: c.password,
+              url: ex.data.url || c.url || '',
+            };
           }
         }
-        return { ok: true };
+        const id = await saveNewItem({
+          vaultId: c.existingVaultId || null,
+          existingId: c.action === 'update' ? c.existingId : null,
+          kind: 'login',
+          payload: baseData,
+        });
+        mem.lastCapturedLogin = null;
+        if (api.hasSessionStorage) await api.storageSessionRemove('lastCapturedLogin');
+        return { ok: true, id, action: c.action || 'create' };
+      }
+
+      case 'GET_PAGE_MATCHES': {
+        await hydrateFromSession();
+        const tabUrl = (sender && sender.tab && sender.tab.url) || msg.url || '';
+        if (!tabUrl || !/^https?:\/\//i.test(tabUrl)) {
+          return { ok: true, unlocked: mem.unlocked, logins: [], passkeys: [] };
+        }
+        if (mem.unlocked) await ensureFreshItems(15_000);
+        if (!mem.unlocked) {
+          return { ok: true, unlocked: false, logins: [], passkeys: [] };
+        }
+        const matched = matchItemsForUrl(tabUrl);
+        const logins = [];
+        for (const item of matched.logins.slice(0, 8)) {
+          let totp = null;
+          if (item.data.totp) {
+            try { totp = await C.computeTotp(item.data.totp); } catch (_) {}
+          }
+          logins.push({
+            id: item.env.id,
+            title: item.data.title || '(untitled)',
+            username: item.data.username || '',
+            hasPassword: Boolean(item.data.password),
+            hasTotp: Boolean(item.data.totp),
+            totpFormatted: totp ? totp.formatted : '',
+            totpRem: totp ? totp.rem : 0,
+          });
+        }
+        const passkeys = matched.passkeys.slice(0, 6).map((item) => ({
+          id: item.env.id,
+          title: item.data.title || 'Passkey',
+          rp_id: item.data.rp_id || '',
+          user_name: item.data.user_name || '',
+          credential_id: item.data.credential_id || '',
+        }));
+        return { ok: true, unlocked: true, logins, passkeys };
+      }
+
+      case 'FILL_PAGE_LOGIN': {
+        await hydrateFromSession();
+        if (!mem.unlocked) throw new Error('Vault is locked');
+        const tabUrl = (sender && sender.tab && sender.tab.url) || '';
+        const found = mem.items.find((x) => x.env.id === msg.itemId && x.env.kind === 'login');
+        if (!found) throw new Error('Login not found');
+        if (!C.matchLoginForUrl(found.data, tabUrl).matched) {
+          throw new Error('Origin mismatch');
+        }
+        let totpCode = '';
+        if (found.data.totp) {
+          const t = await C.computeTotp(found.data.totp);
+          if (t) totpCode = t.raw;
+        }
+        return {
+          ok: true,
+          username: found.data.username || '',
+          password: found.data.password || '',
+          totp: totpCode,
+        };
+      }
+
+      case 'PASSKEY_CHECK_CREATE': {
+        await hydrateFromSession();
+        const origin = msg.origin || (sender && sender.tab && sender.tab.url ? new URL(sender.tab.url).origin : '');
+        const rpId = (msg.rpId || '').toLowerCase();
+        if (!mem.unlocked) {
+          return { ok: true, unlocked: false, excluded: false };
+        }
+        await ensureFreshItems(15_000);
+        if (!C.rpIdMatchesOrigin(rpId, origin)) {
+          return { ok: false, errorName: 'SecurityError', error: 'RP ID does not match origin' };
+        }
+        const excl = new Set(msg.excludeCredentialIds || []);
+        const duplicate = mem.items.find(
+          (x) => x.env.kind === 'passkey' &&
+            (x.data.rp_id || '').toLowerCase() === rpId &&
+            x.data.credential_id &&
+            excl.has(x.data.credential_id)
+        );
+        return { ok: true, unlocked: true, excluded: Boolean(duplicate) };
+      }
+
+      case 'PASSKEY_CREATE': {
+        await hydrateFromSession();
+        if (!mem.unlocked) throw new Error('Vault is locked');
+        const tabOrigin = sender && sender.tab && sender.tab.url ? new URL(sender.tab.url).origin : msg.origin;
+        const result = await C.makePasskeyCredential({
+          origin: tabOrigin,
+          rpId: msg.rpId,
+          challengeB64Url: msg.challengeB64Url,
+          userName: msg.userName || '',
+          userDisplayName: msg.userDisplayName || '',
+          userIdB64Url: msg.userIdB64Url || '',
+          crossOrigin: Boolean(msg.crossOrigin),
+        });
+        await saveNewItem({
+          kind: 'passkey',
+          payload: result.vaultPayload,
+        });
+        return { ok: true, credential: result.credential };
+      }
+
+      case 'PASSKEY_GET_MATCHES': {
+        await hydrateFromSession();
+        if (!mem.unlocked) return { ok: true, unlocked: false, passkeys: [] };
+        await ensureFreshItems(15_000);
+        const tabOrigin = sender && sender.tab && sender.tab.url ? new URL(sender.tab.url).origin : msg.origin;
+        const rpId = (msg.rpId || (tabOrigin ? new URL(tabOrigin).hostname : '')).toLowerCase();
+        if (!C.rpIdMatchesOrigin(rpId, tabOrigin)) {
+          return { ok: false, errorName: 'SecurityError', error: 'RP ID does not match origin' };
+        }
+        const allow = Array.isArray(msg.allowCredentialIds) && msg.allowCredentialIds.length
+          ? new Set(msg.allowCredentialIds)
+          : null;
+        const matches = mem.items
+          .filter((x) => {
+            if (x.env.kind !== 'passkey' || !x.data.private_jwk) return false;
+            const itemRp = (x.data.rp_id || '').toLowerCase();
+            if (itemRp !== rpId && !C.rpIdMatchesOrigin(itemRp, tabOrigin)) return false;
+            if (allow && x.data.credential_id && !allow.has(x.data.credential_id)) return false;
+            return true;
+          })
+          .map((x) => ({
+            id: x.env.id,
+            title: x.data.title || `Passkey (${x.data.rp_id})`,
+            rp_id: x.data.rp_id || rpId,
+            user_name: x.data.user_name || x.data.user_display_name || '',
+            credential_id: x.data.credential_id || '',
+          }));
+        return { ok: true, unlocked: true, passkeys: matches };
+      }
+
+      case 'PASSKEY_SIGN': {
+        await hydrateFromSession();
+        if (!mem.unlocked) throw new Error('Vault is locked');
+        const tabOrigin = sender && sender.tab && sender.tab.url ? new URL(sender.tab.url).origin : msg.origin;
+        const found = mem.items.find((x) => x.env.id === msg.itemId && x.env.kind === 'passkey');
+        if (!found || !found.data.private_jwk) throw new Error('Passkey not found');
+        const rpId = (msg.rpId || found.data.rp_id || new URL(tabOrigin).hostname).toLowerCase();
+        const credential = await C.signPasskeyAssertion({
+          origin: tabOrigin,
+          rpId,
+          challengeB64Url: msg.challengeB64Url,
+          credentialIdB64Url: found.data.credential_id || '',
+          privateJwkStr: found.data.private_jwk,
+          userHandleB64Url: found.data.user_handle || '',
+          crossOrigin: Boolean(msg.crossOrigin),
+        });
+        return { ok: true, credential };
       }
 
       case 'GET_CAPTURED_LOGIN': {

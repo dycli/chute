@@ -157,7 +157,7 @@ function makeItemCard(entry, { isSiteMatch = false } = {}) {
   };
 
   if (env.kind === 'login') {
-    if (isSiteMatch && state.tabId) {
+    if (state.tabId && state.tabUrl.startsWith('http')) {
       addBtn(
         'Fill',
         async () => {
@@ -167,6 +167,7 @@ function makeItemCard(entry, { isSiteMatch = false } = {}) {
               tabId: state.tabId,
               tabUrl: state.tabUrl,
               itemId: env.id,
+              allowManual: !isSiteMatch,
             });
             if (res.filled) window.close();
             else toast('No visible login fields on this page');
@@ -174,7 +175,7 @@ function makeItemCard(entry, { isSiteMatch = false } = {}) {
             toast(e.message);
           }
         },
-        'primary sm'
+        isSiteMatch ? 'primary sm' : 'sm'
       );
     }
     if (data.username) addBtn('User', () => copySecret(data.username, 'Username'));

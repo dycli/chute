@@ -38,6 +38,9 @@ object VaultSession {
     @Volatile
     private var profile: VaultProfile? = null
 
+    @Volatile
+    private var lastSyncedAtMs: Long = 0L
+
     private val vaultKeys = mutableMapOf<String, ByteArray>()
 
     @Synchronized
@@ -50,6 +53,7 @@ object VaultSession {
         vaultKeys.values.forEach { it.fill(0) }
         masterKey = null
         privateKeyPkcs8 = null
+        lastSyncedAtMs = 0L
         vaultKeys.clear()
         _state.update {
             it.copy(
@@ -266,6 +270,7 @@ object VaultSession {
         val approvals = (ChuteApi.listPendingApprovals(config) as? ApiResult.Success)?.data
             ?: _state.value.pendingApprovals
 
+        lastSyncedAtMs = System.currentTimeMillis()
         _state.update {
             it.copy(
                 unlocked = true,
@@ -273,6 +278,13 @@ object VaultSession {
                 items = allDecrypted,
                 pendingApprovals = approvals,
             )
+        }
+    }
+
+    fun refreshIfStale(config: ChuteConfig, maxAgeMs: Long = 30_000L) {
+        if (!isUnlocked()) return
+        if (_state.value.items.isEmpty() || System.currentTimeMillis() - lastSyncedAtMs > maxAgeMs) {
+            runCatching { reloadVaultsAndItems(config) }
         }
     }
 
@@ -423,14 +435,26 @@ object VaultSession {
         }
     }
 
-    /** Returns strictly origin-matched logins for Android AutofillService. */
+    /** Returns origin-matched logins (URL matches sorted ahead of unbound title matches) for Android AutofillService. */
     fun matchLoginsForAutofill(webDomain: String?, packageName: String?): List<DecryptedVaultItem> {
         val logins = _state.value.items.filter { it.kind == "login" }
         if (!webDomain.isNullOrBlank()) {
-            return logins.filter { it.url.isNotBlank() && VaultCrypto.urlMatchesOrigin(it.url, webDomain) }
+            return logins
+                .mapNotNull { item ->
+                    val score = VaultCrypto.matchLoginForWebDomain(item.title, item.url, item.urls, webDomain)
+                    if (score > 0) score to item else null
+                }
+                .sortedByDescending { it.first }
+                .map { it.second }
         }
         if (!packageName.isNullOrBlank()) {
-            return logins.filter { it.url.isNotBlank() && VaultCrypto.packageMatchesDomain(it.url, packageName) }
+            return logins
+                .mapNotNull { item ->
+                    val score = VaultCrypto.matchLoginForPackage(item.title, item.url, item.urls, packageName)
+                    if (score > 0) score to item else null
+                }
+                .sortedByDescending { it.first }
+                .map { it.second }
         }
         return emptyList()
     }

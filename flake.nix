@@ -17,6 +17,7 @@
         fileset = nixpkgs.lib.fileset.unions [
           ./Cargo.toml
           ./Cargo.lock
+          ./assets
           ./src
           ./tests
         ];

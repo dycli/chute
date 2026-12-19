@@ -4,12 +4,14 @@ import android.app.PendingIntent
 import android.app.assist.AssistStructure
 import android.content.Context
 import android.content.Intent
+import android.graphics.drawable.Icon
 import android.os.CancellationSignal
 import android.service.autofill.AutofillService
 import android.service.autofill.Dataset
 import android.service.autofill.FillCallback
 import android.service.autofill.FillRequest
 import android.service.autofill.FillResponse
+import android.service.autofill.InlinePresentation
 import android.service.autofill.SaveCallback
 import android.service.autofill.SaveInfo
 import android.service.autofill.SaveRequest
@@ -17,7 +19,9 @@ import android.text.InputType
 import android.view.View
 import android.view.autofill.AutofillId
 import android.view.autofill.AutofillValue
+import android.view.inputmethod.InlineSuggestionsRequest
 import android.widget.RemoteViews
+import androidx.autofill.inline.v1.InlineSuggestionUi
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -77,11 +81,13 @@ class ChuteAutofillService : AutofillService() {
             return
         }
 
-        if (ChuteStore.get(applicationContext).getConfig() == null) {
+        val config = ChuteStore.get(applicationContext).getConfig()
+        if (config == null) {
             callback.onSuccess(null)
             return
         }
 
+        val inlineReq = request.inlineSuggestionsRequest
         if (!VaultSession.isUnlocked()) {
             val ids = fields.allIds
             if (ids.isEmpty()) {
@@ -104,16 +110,31 @@ class ChuteAutofillService : AutofillService() {
                 title = "Unlock Chute Vault",
                 subtitle = fields.webDomain ?: fields.packageName ?: "Zero-knowledge autofill",
             )
+            val inlinePres = makeInlinePresentation(
+                context = this,
+                inlineRequest = inlineReq,
+                index = 0,
+                title = "Unlock Chute",
+                subtitle = fields.webDomain ?: fields.packageName,
+            )
             @Suppress("DEPRECATION")
-            val response = FillResponse.Builder()
-                .setAuthentication(ids, sender, presentation)
-                .build()
-            callback.onSuccess(response)
+            val respBuilder = FillResponse.Builder()
+            if (inlinePres != null) {
+                @Suppress("DEPRECATION")
+                respBuilder.setAuthentication(ids, sender, presentation, inlinePres)
+            } else {
+                @Suppress("DEPRECATION")
+                respBuilder.setAuthentication(ids, sender, presentation)
+            }
+            callback.onSuccess(respBuilder.build())
             return
         }
 
-        val response = buildUnlockedFillResponse(this, fields)
-        callback.onSuccess(response)
+        serviceScope.launch {
+            VaultSession.refreshIfStale(config, maxAgeMs = 30_000L)
+            val response = buildUnlockedFillResponse(this@ChuteAutofillService, fields, inlineReq)
+            callback.onSuccess(response)
+        }
     }
 
     override fun onSaveRequest(request: SaveRequest, callback: SaveCallback) {
@@ -158,35 +179,83 @@ class ChuteAutofillService : AutofillService() {
                 setTextViewText(R.id.autofill_subtitle, subtitle)
             }
 
+        fun makeInlinePresentation(
+            context: Context,
+            inlineRequest: InlineSuggestionsRequest?,
+            index: Int,
+            title: String,
+            subtitle: String?,
+        ): InlinePresentation? {
+            if (inlineRequest == null) return null
+            val specs = inlineRequest.inlinePresentationSpecs
+            if (specs.isEmpty()) return null
+            if (inlineRequest.maxSuggestionCount in 1..index) return null
+            val spec = specs[minOf(index, specs.lastIndex)]
+            val attribution = PendingIntent.getActivity(
+                context,
+                2000 + index,
+                Intent(context, MainActivity::class.java),
+                PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+            )
+            return runCatching {
+                val builder = InlineSuggestionUi.newContentBuilder(attribution)
+                    .setTitle(title)
+                    .setStartIcon(Icon.createWithResource(context, R.mipmap.ic_launcher))
+                if (!subtitle.isNullOrBlank()) {
+                    builder.setSubtitle(subtitle)
+                }
+                InlinePresentation(builder.build().slice, spec, false)
+            }.getOrNull()
+        }
+
         @Suppress("DEPRECATION")
-        fun buildUnlockedFillResponse(context: Context, fields: ParsedAutofillFields): FillResponse? {
+        fun buildUnlockedFillResponse(
+            context: Context,
+            fields: ParsedAutofillFields,
+            inlineRequest: InlineSuggestionsRequest? = null,
+        ): FillResponse? {
             val builder = FillResponse.Builder()
             var datasetCount = 0
 
             if (fields.hasLoginFields) {
                 val matches = VaultSession.matchLoginsForAutofill(fields.webDomain, fields.packageName)
+                val otpOnly = fields.otpId != null && fields.passwordId == null && fields.usernameId == null
                 for (item in matches.take(8)) {
                     val ds = Dataset.Builder()
+                    val totpObj = if (item.totp.isNotEmpty()) VaultCrypto.computeTotp(item.totp) else null
+                    val displayTitle = if (otpOnly && totpObj != null) "2FA · ${totpObj.formatted}" else item.title
+                    val displaySub = item.username.ifBlank { item.url.ifBlank { "Chute Vault" } }
                     val presentation = makeRowPresentation(
                         context = context,
-                        title = item.title,
-                        subtitle = item.username.ifBlank { item.url.ifBlank { "Chute Vault" } },
+                        title = displayTitle,
+                        subtitle = displaySub,
                     )
-                    var anyField = false
-                    if (fields.usernameId != null && item.username.isNotEmpty()) {
-                        ds.setValue(fields.usernameId, AutofillValue.forText(item.username), presentation)
-                        anyField = true
-                    }
-                    if (fields.passwordId != null && item.password.isNotEmpty()) {
-                        ds.setValue(fields.passwordId, AutofillValue.forText(item.password), presentation)
-                        anyField = true
-                    }
-                    if (fields.otpId != null && item.totp.isNotEmpty()) {
-                        val code = VaultCrypto.computeTotp(item.totp)?.raw
-                        if (!code.isNullOrEmpty()) {
-                            ds.setValue(fields.otpId, AutofillValue.forText(code), presentation)
-                            anyField = true
+                    val inlinePres = makeInlinePresentation(
+                        context = context,
+                        inlineRequest = inlineRequest,
+                        index = datasetCount,
+                        title = displayTitle,
+                        subtitle = displaySub,
+                    )
+                    fun bind(id: AutofillId, value: String) {
+                        if (inlinePres != null) {
+                            ds.setValue(id, AutofillValue.forText(value), presentation, inlinePres)
+                        } else {
+                            ds.setValue(id, AutofillValue.forText(value), presentation)
                         }
+                    }
+                    var anyField = false
+                    if (!otpOnly && fields.usernameId != null && item.username.isNotEmpty()) {
+                        bind(fields.usernameId, item.username)
+                        anyField = true
+                    }
+                    if (!otpOnly && fields.passwordId != null && item.password.isNotEmpty()) {
+                        bind(fields.passwordId, item.password)
+                        anyField = true
+                    }
+                    if (fields.otpId != null && totpObj != null) {
+                        bind(fields.otpId, totpObj.raw)
+                        anyField = true
                     }
                     if (anyField) {
                         builder.addDataset(ds.build())
@@ -199,37 +268,52 @@ class ChuteAutofillService : AutofillService() {
                 val cards = VaultSession.allCards()
                 for (card in cards.take(6)) {
                     val ds = Dataset.Builder()
+                    val cardSub = "${card.cardBrand.uppercase(Locale.US)} •••• ${card.last4} · ${card.expMonth}/${card.expYear}"
                     val presentation = makeRowPresentation(
                         context = context,
                         title = card.title,
-                        subtitle = "${card.cardBrand.uppercase(Locale.US)} •••• ${card.last4} · ${card.expMonth}/${card.expYear}",
+                        subtitle = cardSub,
                     )
+                    val inlinePres = makeInlinePresentation(
+                        context = context,
+                        inlineRequest = inlineRequest,
+                        index = datasetCount,
+                        title = card.title,
+                        subtitle = "•••• ${card.last4}",
+                    )
+                    fun bind(id: AutofillId, value: String) {
+                        if (inlinePres != null) {
+                            ds.setValue(id, AutofillValue.forText(value), presentation, inlinePres)
+                        } else {
+                            ds.setValue(id, AutofillValue.forText(value), presentation)
+                        }
+                    }
                     var anyField = false
                     val cleanNum = card.cardNumber.filter { it.isDigit() }
                     if (fields.cardNumberId != null && cleanNum.isNotEmpty()) {
-                        ds.setValue(fields.cardNumberId, AutofillValue.forText(cleanNum), presentation)
+                        bind(fields.cardNumberId, cleanNum)
                         anyField = true
                     }
                     if (fields.cardNameId != null && card.cardholder.isNotEmpty()) {
-                        ds.setValue(fields.cardNameId, AutofillValue.forText(card.cardholder), presentation)
+                        bind(fields.cardNameId, card.cardholder)
                         anyField = true
                     }
                     if (fields.cardExpMonthId != null && card.expMonth.isNotEmpty()) {
-                        ds.setValue(fields.cardExpMonthId, AutofillValue.forText(card.expMonth.padStart(2, '0')), presentation)
+                        bind(fields.cardExpMonthId, card.expMonth.padStart(2, '0'))
                         anyField = true
                     }
                     if (fields.cardExpYearId != null && card.expYear.isNotEmpty()) {
-                        ds.setValue(fields.cardExpYearId, AutofillValue.forText(card.expYear), presentation)
+                        bind(fields.cardExpYearId, card.expYear)
                         anyField = true
                     }
                     if (fields.cardExpDateId != null && card.expMonth.isNotEmpty() && card.expYear.isNotEmpty()) {
                         val mm = card.expMonth.padStart(2, '0')
                         val yy = card.expYear.takeLast(2)
-                        ds.setValue(fields.cardExpDateId, AutofillValue.forText("$mm/$yy"), presentation)
+                        bind(fields.cardExpDateId, "$mm/$yy")
                         anyField = true
                     }
                     if (fields.cardCvvId != null && card.cvv.isNotEmpty()) {
-                        ds.setValue(fields.cardCvvId, AutofillValue.forText(card.cvv), presentation)
+                        bind(fields.cardCvvId, card.cvv)
                         anyField = true
                     }
                     if (anyField) {
@@ -273,10 +357,14 @@ class ChuteAutofillService : AutofillService() {
 
                 val afId = node.autofillId
                 if (afId != null && node.visibility == View.VISIBLE) {
-                    val hints = node.autofillHints?.map { it.lowercase(Locale.US) }.orEmpty()
+                    val hints = node.autofillHints
+                        ?.flatMap { it.lowercase(Locale.US).split(Regex("\\s+")) }
+                        ?.filter { it.isNotEmpty() }
+                        .orEmpty()
                     val htmlAttrs = node.htmlInfo?.attributes?.associate {
                         it.first.lowercase(Locale.US) to it.second.lowercase(Locale.US)
                     }.orEmpty()
+                    val acTokens = htmlAttrs["autocomplete"].orEmpty().split(Regex("\\s+")).filter { it.isNotEmpty() }
                     val hintText = listOfNotNull(
                         node.idEntry,
                         node.hint,
@@ -296,62 +384,68 @@ class ChuteAutofillService : AutofillService() {
                                 variation == InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD)
                     val isHtmlPassword = htmlAttrs["type"] == "password"
                     val isEditable = node.autofillType != View.AUTOFILL_TYPE_NONE &&
-                        (node.className?.contains("EditText") == true || node.htmlInfo?.tag == "input")
+                        (node.autofillType == View.AUTOFILL_TYPE_TEXT ||
+                            node.className?.contains("EditText") == true ||
+                            node.htmlInfo?.tag?.equals("input", ignoreCase = true) == true)
 
                     when {
                         passwordId == null && (
                             View.AUTOFILL_HINT_PASSWORD in hints ||
                                 "new-password" in hints ||
                                 "current-password" in hints ||
+                                "current-password" in acTokens ||
+                                "new-password" in acTokens ||
                                 isPasswordType ||
                                 isHtmlPassword
                             ) -> passwordId = afId
 
                         cardNumberId == null && (
                             View.AUTOFILL_HINT_CREDIT_CARD_NUMBER in hints ||
-                                htmlAttrs["autocomplete"] == "cc-number" ||
-                                (isEditable && Regex("\\b(card.?num|cc.?num|cardnumber)\\b").containsMatchIn(hintText))
+                                "cc-number" in acTokens ||
+                                (isEditable && Regex("(?:^|[^a-z0-9])(card.?num|cc.?num|cardnumber)(?:$|[^a-z0-9])").containsMatchIn(hintText))
                             ) -> cardNumberId = afId
 
                         cardCvvId == null && (
                             View.AUTOFILL_HINT_CREDIT_CARD_SECURITY_CODE in hints ||
-                                htmlAttrs["autocomplete"] == "cc-csc" ||
-                                (isEditable && Regex("\\b(cvv|cvc|csc|security.?code)\\b").containsMatchIn(hintText))
+                                "cc-csc" in acTokens ||
+                                (isEditable && Regex("(?:^|[^a-z0-9])(cvv|cvc|csc|security.?code)(?:$|[^a-z0-9])").containsMatchIn(hintText))
                             ) -> cardCvvId = afId
 
                         cardExpMonthId == null && (
                             View.AUTOFILL_HINT_CREDIT_CARD_EXPIRATION_MONTH in hints ||
-                                htmlAttrs["autocomplete"] == "cc-exp-month"
+                                "cc-exp-month" in acTokens
                             ) -> cardExpMonthId = afId
 
                         cardExpYearId == null && (
                             View.AUTOFILL_HINT_CREDIT_CARD_EXPIRATION_YEAR in hints ||
-                                htmlAttrs["autocomplete"] == "cc-exp-year"
+                                "cc-exp-year" in acTokens
                             ) -> cardExpYearId = afId
 
                         cardExpDateId == null && (
                             View.AUTOFILL_HINT_CREDIT_CARD_EXPIRATION_DATE in hints ||
-                                htmlAttrs["autocomplete"] == "cc-exp" ||
-                                (isEditable && Regex("\\b(expir|mm\\s*/\\s*yy)\\b").containsMatchIn(hintText))
+                                "cc-exp" in acTokens ||
+                                (isEditable && Regex("(?:^|[^a-z0-9])(expir|mm\\s*/\\s*yy)(?:$|[^a-z0-9])").containsMatchIn(hintText))
                             ) -> cardExpDateId = afId
 
                         cardNameId == null && (
-                            htmlAttrs["autocomplete"] == "cc-name" ||
-                                (isEditable && Regex("\\b(cardholder|name.?on.?card)\\b").containsMatchIn(hintText))
+                            "cc-name" in acTokens ||
+                                (isEditable && Regex("(?:^|[^a-z0-9])(cardholder|name.?on.?card)(?:$|[^a-z0-9])").containsMatchIn(hintText))
                             ) -> cardNameId = afId
 
                         otpId == null && (
                             "smsotpcode" in hints ||
                                 "one-time-code" in hints ||
-                                htmlAttrs["autocomplete"] == "one-time-code" ||
-                                (isEditable && Regex("\\b(otp|totp|2fa|verification.?code|auth.?code)\\b").containsMatchIn(hintText))
+                                "one-time-code" in acTokens ||
+                                (isEditable && Regex("(?:^|[^a-z0-9])(otp|totp|2fa|app_otp|verification.?code|auth.?code)(?:$|[^a-z0-9])").containsMatchIn(hintText))
                             ) -> otpId = afId
 
                         usernameId == null && (
                             View.AUTOFILL_HINT_USERNAME in hints ||
                                 View.AUTOFILL_HINT_EMAIL_ADDRESS in hints ||
+                                "username" in acTokens ||
+                                "email" in acTokens ||
                                 htmlAttrs["type"] == "email" ||
-                                (isEditable && Regex("\\b(username|email|e-mail|login|userid|account)\\b").containsMatchIn(hintText))
+                                (isEditable && Regex("(?:^|[^a-z0-9])(username|email|e-mail|login|userid|user_id|account)(?:$|[^a-z0-9])").containsMatchIn(hintText))
                             ) -> usernameId = afId
                     }
                 }

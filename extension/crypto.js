@@ -162,6 +162,15 @@
     'co.uk', 'org.uk', 'gov.uk', 'ac.uk', 'com.au', 'net.au', 'org.au',
     'co.jp', 'ne.jp', 'or.jp', 'co.nz', 'com.br', 'com.mx', 'co.za',
   ]);
+  const REVERSE_DNS_ROOTS = new Set(['com', 'org', 'net', 'io', 'edu', 'gov']);
+  const COMMON_WEB_TLDS = new Set([
+    'com', 'org', 'net', 'io', 'dev', 'app', 'ai', 'co', 'is', 'uk', 'de',
+    'fr', 'jp', 'au', 'ca', 'us', 'edu', 'gov', 'me', 'tv', 'gg', 'xyz',
+    'info', 'biz', 'cloud', 'tech', 'site', 'online', 'sh', 'so', 'to',
+  ]);
+  const GENERIC_TITLE_LABELS = new Set([
+    'www', 'app', 'web', 'mail', 'login', 'auth', 'sso', 'api', 'com', 'org', 'net', 'account',
+  ]);
 
   function extractRegistrableDomain(hostname) {
     const h = (hostname || '').toLowerCase().replace(/\.+$/, '');
@@ -175,22 +184,137 @@
     return lastTwo;
   }
 
+  function extractAndroidAppDomain(raw) {
+    const s = (raw || '').trim();
+    if (!s) return null;
+    let pkg = '';
+    if (/^androidapp:\/\//i.test(s)) {
+      pkg = s.slice('androidapp://'.length).split(/[/?#\s]/)[0].toLowerCase().replace(/\.+$/, '');
+    } else if (!s.includes('://') && !s.includes('/') && !/\s/.test(s)) {
+      const lower = s.toLowerCase().replace(/\.+$/, '');
+      const parts = lower.split('.');
+      if (
+        parts.length >= 3 &&
+        REVERSE_DNS_ROOTS.has(parts[0]) &&
+        !COMMON_WEB_TLDS.has(parts[parts.length - 1]) &&
+        parts.every((p) => /^[a-z0-9_-]+$/.test(p))
+      ) {
+        pkg = lower;
+      }
+    }
+    if (!pkg) return null;
+    const parts = pkg.split('.').filter(Boolean);
+    if (parts.length < 2) return null;
+    if (parts.length >= 3 && parts[0].length === 2 && (parts[1] === 'co' || parts[1] === 'org' || parts[1] === 'com')) {
+      return `${parts[2]}.${parts[1]}.${parts[0]}`;
+    }
+    return `${parts[1]}.${parts[0]}`;
+  }
+
+  function splitCandidateUrls(raw) {
+    if (!raw) return [];
+    const out = [];
+    for (const part of String(raw).split(/[\r\n,;]+/)) {
+      const t = part.trim();
+      if (!t) continue;
+      // Also split space-separated URLs like "https://github.com https://gist.github.com"
+      const sub = t.split(/\s+(?=(?:https?|androidapp|ssh|git):\/\/)/i);
+      for (const s of sub) {
+        const clean = s.trim();
+        if (clean) out.push(clean);
+      }
+    }
+    return out;
+  }
+
+  function extractHostFromCandidate(raw) {
+    const s = (raw || '').trim();
+    if (!s) return '';
+    const appDomain = extractAndroidAppDomain(s);
+    if (appDomain) return appDomain;
+    if (/^(javascript|data|file|about|mailto):/i.test(s)) return '';
+    // SCP-style git URL: git@github.com:org/repo
+    const scp = s.match(/^[^@\s:/]+@([a-z0-9.-]+\.[a-z]{2,}):/i);
+    if (scp) return scp[1].toLowerCase().replace(/\.+$/, '');
+    try {
+      const normalized = /^[a-z][a-z0-9+.-]*:\/\//i.test(s)
+        ? s.replace(/^(ssh|git|ftp|sftp):\/\//i, 'https://')
+        : 'https://' + s.replace(/^\/+/, '');
+      const u = new URL(normalized);
+      if (u.protocol !== 'https:' && u.protocol !== 'http:') return '';
+      return u.hostname.toLowerCase().replace(/\.+$/, '');
+    } catch (_) {
+      return '';
+    }
+  }
+
+  function parsePageHost(pageUrl) {
+    if (!pageUrl) return '';
+    const p = String(pageUrl).trim();
+    try {
+      const page = new URL(/^[a-z][a-z0-9+.-]*:\/\//i.test(p) ? p : 'https://' + p);
+      if (page.protocol !== 'https:' && page.protocol !== 'http:') return '';
+      return page.hostname.toLowerCase().replace(/\.+$/, '');
+    } catch (_) {
+      return '';
+    }
+  }
+
   function urlMatchesOrigin(storedUrl, pageUrl) {
     if (!storedUrl || !pageUrl) return false;
-    try {
-      const page = new URL(pageUrl);
-      if (page.protocol !== 'https:' && page.protocol !== 'http:') return false;
-      const raw = storedUrl.trim();
-      const candidate = new URL(/^https?:\/\//i.test(raw) ? raw : 'https://' + raw);
-      const pageHost = page.hostname.toLowerCase();
-      const candHost = candidate.hostname.toLowerCase();
+    const pageHost = parsePageHost(pageUrl);
+    if (!pageHost) return false;
+    const pageReg = extractRegistrableDomain(pageHost);
+    for (const token of splitCandidateUrls(storedUrl)) {
+      const candHost = extractHostFromCandidate(token);
+      if (!candHost) continue;
       if (pageHost === candHost) return true;
-      const pageReg = extractRegistrableDomain(pageHost);
       const candReg = extractRegistrableDomain(candHost);
-      return Boolean(pageReg && candReg && pageReg === candReg);
-    } catch (_) {
-      return false;
+      if (pageReg && candReg && pageReg === candReg) return true;
     }
+    return false;
+  }
+
+  // Matches a login item against a page URL using (1) primary url & extra urls
+  // (including androidapp:// and reverse-DNS package names), or (2) when the item
+  // has no host-bound URL at all, a strict domain/brand match on its title.
+  function matchLoginForUrl(data, pageUrl) {
+    if (!data || !pageUrl) return { matched: false, via: null };
+    const pageHost = parsePageHost(pageUrl);
+    if (!pageHost) return { matched: false, via: null };
+
+    const urls = [];
+    if (data.url) urls.push(data.url);
+    if (Array.isArray(data.urls)) {
+      for (const u of data.urls) if (u) urls.push(u);
+    }
+
+    let hasAnyBoundHost = false;
+    for (const u of urls) {
+      if (urlMatchesOrigin(u, pageUrl)) return { matched: true, via: 'url' };
+      for (const tok of splitCandidateUrls(u)) {
+        if (extractHostFromCandidate(tok)) hasAnyBoundHost = true;
+      }
+    }
+
+    // Only fall back to title matching if the item isn't already bound to a different site.
+    const title = (data.title || '').trim();
+    if (!hasAnyBoundHost && title) {
+      if (!/\s/.test(title) && title.includes('.') && urlMatchesOrigin(title, pageUrl)) {
+        return { matched: true, via: 'url' };
+      }
+      const pageReg = extractRegistrableDomain(pageHost);
+      const brand = pageReg.split('.')[0];
+      if (brand && brand.length >= 3 && !GENERIC_TITLE_LABELS.has(brand)) {
+        const titleNorm = title.toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
+        const titleCompact = title.toLowerCase().replace(/[^a-z0-9]+/g, '');
+        const firstWord = titleNorm.split(' ')[0];
+        if (titleNorm === brand || titleCompact === brand || firstWord === brand) {
+          return { matched: true, via: 'title' };
+        }
+      }
+    }
+    return { matched: false, via: null };
   }
 
   function base32Decode(str) {
@@ -265,6 +389,262 @@
     return { credential_id: credId, private_jwk: JSON.stringify(privJwk), public_spki: b64Enc(pubSpki) };
   }
 
+  // ---- Minimal canonical CBOR + FIDO2 / WebAuthn Level 2/3 helpers ----
+  function cborHead(major, n) {
+    const m = major << 5;
+    if (n < 24) return [m | n];
+    if (n < 0x100) return [m | 24, n];
+    if (n < 0x10000) return [m | 25, (n >>> 8) & 0xff, n & 0xff];
+    return [m | 26, (n >>> 24) & 0xff, (n >>> 16) & 0xff, (n >>> 8) & 0xff, n & 0xff];
+  }
+
+  function cborEncode(val) {
+    if (typeof val === 'number') {
+      if (val >= 0) return new Uint8Array(cborHead(0, val));
+      return new Uint8Array(cborHead(1, -1 - val));
+    }
+    if (val instanceof Uint8Array) {
+      const h = cborHead(2, val.length);
+      const out = new Uint8Array(h.length + val.length);
+      out.set(h, 0);
+      out.set(val, h.length);
+      return out;
+    }
+    if (typeof val === 'string') {
+      const b = new TextEncoder().encode(val);
+      const h = cborHead(3, b.length);
+      const out = new Uint8Array(h.length + b.length);
+      out.set(h, 0);
+      out.set(b, h.length);
+      return out;
+    }
+    if (val instanceof Map) {
+      const parts = [new Uint8Array(cborHead(5, val.size))];
+      for (const [k, v] of val.entries()) {
+        parts.push(cborEncode(k), cborEncode(v));
+      }
+      const total = parts.reduce((acc, p) => acc + p.length, 0);
+      const out = new Uint8Array(total);
+      let off = 0;
+      for (const p of parts) {
+        out.set(p, off);
+        off += p.length;
+      }
+      return out;
+    }
+    throw new Error('Unsupported CBOR type');
+  }
+
+  function padLeft32(bytes) {
+    if (bytes.length === 32) return bytes;
+    if (bytes.length > 32) return bytes.slice(bytes.length - 32);
+    const out = new Uint8Array(32);
+    out.set(bytes, 32 - bytes.length);
+    return out;
+  }
+
+  // Convert WebCrypto ECDSA IEEE P1363 (r || s) signature to ASN.1 DER required by WebAuthn.
+  function p1363ToDer(sigBytes) {
+    const half = sigBytes.length / 2;
+    const encodeInt = (raw) => {
+      let i = 0;
+      while (i < raw.length - 1 && raw[i] === 0) i++;
+      let slice = raw.slice(i);
+      if (slice[0] & 0x80) {
+        const prefixed = new Uint8Array(slice.length + 1);
+        prefixed[0] = 0x00;
+        prefixed.set(slice, 1);
+        slice = prefixed;
+      }
+      return new Uint8Array([0x02, slice.length, ...slice]);
+    };
+    const r = encodeInt(sigBytes.slice(0, half));
+    const s = encodeInt(sigBytes.slice(half));
+    const bodyLen = r.length + s.length;
+    const header = bodyLen < 128 ? [0x30, bodyLen] : [0x30, 0x81, bodyLen];
+    const out = new Uint8Array(header.length + bodyLen);
+    out.set(header, 0);
+    out.set(r, header.length);
+    out.set(s, header.length + r.length);
+    return out;
+  }
+
+  // Deterministic 16-byte AAGUID identifying Chute Vault synced software passkeys.
+  const CHUTE_AAGUID = new Uint8Array([
+    0xc4, 0x07, 0xe0, 0x01, 0x5a, 0x1f, 0x4c, 0x8a,
+    0x9e, 0x2b, 0x7d, 0x1c, 0x6f, 0x8e, 0x3a, 0x01,
+  ]);
+
+  function rpIdMatchesOrigin(rpId, originUrl) {
+    const rp = (rpId || '').trim().toLowerCase().replace(/\.+$/, '');
+    const host = parsePageHost(originUrl);
+    if (!rp || !host) return false;
+    if (rp === host) return true;
+    if (host === 'localhost' || /^\d+\.\d+\.\d+\.\d+$/.test(host) || host.includes(':')) return false;
+    if (!host.endsWith('.' + rp)) return false;
+    // Block claiming a bare public suffix like "com" or "co.uk".
+    const reg = extractRegistrableDomain(host);
+    return rp.length >= reg.length && (rp === reg || rp.endsWith('.' + reg));
+  }
+
+  async function sha256Bytes(bytes) {
+    return new Uint8Array(await crypto.subtle.digest('SHA-256', bytes));
+  }
+
+  async function importPasskeyPrivateKey(rawKeyStr) {
+    const trimmed = String(rawKeyStr || '').trim();
+    if (trimmed.startsWith('{')) {
+      const jwk = JSON.parse(trimmed);
+      if (jwk.kty === 'EC') {
+        const crv = jwk.crv || 'P-256';
+        const hash = crv === 'P-384' ? 'SHA-384' : (crv === 'P-521' ? 'SHA-512' : 'SHA-256');
+        const key = await crypto.subtle.importKey('jwk', jwk, { name: 'ECDSA', namedCurve: crv }, false, ['sign']);
+        return { key, alg: { name: 'ECDSA', hash }, isEcdsa: true };
+      }
+      if (jwk.kty === 'OKP' && jwk.crv === 'Ed25519') {
+        const key = await crypto.subtle.importKey('jwk', jwk, { name: 'Ed25519' }, false, ['sign']);
+        return { key, alg: { name: 'Ed25519' }, isEcdsa: false };
+      }
+      if (jwk.kty === 'RSA') {
+        const key = await crypto.subtle.importKey('jwk', jwk, { name: 'RSASSA-PKCS1-v1_5', hash: 'SHA-256' }, false, ['sign']);
+        return { key, alg: { name: 'RSASSA-PKCS1-v1_5' }, isEcdsa: false };
+      }
+    }
+    // PKCS#8 PEM fallback (e.g. raw KeePassXC KPEX_PASSKEY_PRIVATE_KEY_PEM)
+    const b64 = trimmed.replace(/-----[^-]+-----/g, '').replace(/\s+/g, '');
+    const der = b64Dec(b64);
+    for (const [impAlg, signAlg, isEcdsa] of [
+      [{ name: 'ECDSA', namedCurve: 'P-256' }, { name: 'ECDSA', hash: 'SHA-256' }, true],
+      [{ name: 'ECDSA', namedCurve: 'P-384' }, { name: 'ECDSA', hash: 'SHA-384' }, true],
+      [{ name: 'Ed25519' }, { name: 'Ed25519' }, false],
+      [{ name: 'RSASSA-PKCS1-v1_5', hash: 'SHA-256' }, { name: 'RSASSA-PKCS1-v1_5' }, false],
+    ]) {
+      try {
+        const key = await crypto.subtle.importKey('pkcs8', der, impAlg, false, ['sign']);
+        return { key, alg: signAlg, isEcdsa };
+      } catch (_) {}
+    }
+    throw new Error('Unsupported passkey private key format');
+  }
+
+  async function makePasskeyCredential({ origin, rpId, challengeB64Url, userName = '', userDisplayName = '', userIdB64Url = '', crossOrigin = false }) {
+    const resolvedRpId = (rpId || parsePageHost(origin)).toLowerCase().replace(/\.+$/, '');
+    if (!rpIdMatchesOrigin(resolvedRpId, origin)) {
+      throw new Error(`SecurityError: RP ID "${resolvedRpId}" does not match origin "${origin}"`);
+    }
+    const kp = await crypto.subtle.generateKey(
+      { name: 'ECDSA', namedCurve: 'P-256' },
+      true,
+      ['sign', 'verify']
+    );
+    const privJwk = await crypto.subtle.exportKey('jwk', kp.privateKey);
+    const pubSpki = new Uint8Array(await crypto.subtle.exportKey('spki', kp.publicKey));
+    const credIdBytes = crypto.getRandomValues(new Uint8Array(32));
+    const credIdB64u = b64UrlEnc(credIdBytes);
+
+    const clientDataStr = JSON.stringify({
+      type: 'webauthn.create',
+      challenge: challengeB64Url,
+      origin,
+      crossOrigin: Boolean(crossOrigin),
+    });
+    const clientDataBytes = new TextEncoder().encode(clientDataStr);
+
+    // Canonical COSE EC2 P-256 public key map (keys sorted by CBOR encoding: 1, 3, -1, -2, -3).
+    const coseMap = new Map([
+      [1, 2],    // kty: EC2
+      [3, -7],   // alg: ES256
+      [-1, 1],   // crv: P-256
+      [-2, padLeft32(b64UrlDec(privJwk.x))],
+      [-3, padLeft32(b64UrlDec(privJwk.y))],
+    ]);
+    const coseKeyBytes = cborEncode(coseMap);
+
+    const rpIdHash = await sha256Bytes(new TextEncoder().encode(resolvedRpId));
+    // Flags: UP (0x01) | UV (0x04) | BE (0x08) | BS (0x10) | AT (0x40) = 0x5D
+    const authData = new Uint8Array(32 + 1 + 4 + 16 + 2 + credIdBytes.length + coseKeyBytes.length);
+    let off = 0;
+    authData.set(rpIdHash, off); off += 32;
+    authData[off++] = 0x5d;
+    // signCount = 0 (4 zero bytes — WebAuthn L3 synced passkey standard)
+    off += 4;
+    authData.set(CHUTE_AAGUID, off); off += 16;
+    authData[off++] = (credIdBytes.length >>> 8) & 0xff;
+    authData[off++] = credIdBytes.length & 0xff;
+    authData.set(credIdBytes, off); off += credIdBytes.length;
+    authData.set(coseKeyBytes, off);
+
+    const attObj = cborEncode(new Map([
+      ['fmt', 'none'],
+      ['attStmt', new Map()],
+      ['authData', authData],
+    ]));
+
+    return {
+      vaultPayload: {
+        title: userName ? `${resolvedRpId} (${userName})` : `Passkey (${resolvedRpId})`,
+        rp_id: resolvedRpId,
+        user_name: userName,
+        user_display_name: userDisplayName || userName,
+        user_handle: userIdB64Url,
+        credential_id: credIdB64u,
+        private_jwk: JSON.stringify(privJwk),
+        public_spki: b64Enc(pubSpki),
+        sign_count: 0,
+        notes: `Created on ${origin}`,
+      },
+      credential: {
+        id: credIdB64u,
+        rawIdB64u: credIdB64u,
+        clientDataJsonB64u: b64UrlEnc(clientDataBytes),
+        attestationObjectB64u: b64UrlEnc(attObj),
+        authDataB64u: b64UrlEnc(authData),
+        publicKeySpkiB64u: b64UrlEnc(pubSpki),
+        publicKeyAlgorithm: -7,
+        transports: ['internal', 'hybrid'],
+      },
+    };
+  }
+
+  async function signPasskeyAssertion({ origin, rpId, challengeB64Url, credentialIdB64Url, privateJwkStr, userHandleB64Url = '', crossOrigin = false }) {
+    const resolvedRpId = (rpId || parsePageHost(origin)).toLowerCase().replace(/\.+$/, '');
+    if (!rpIdMatchesOrigin(resolvedRpId, origin)) {
+      throw new Error(`SecurityError: RP ID "${resolvedRpId}" does not match origin "${origin}"`);
+    }
+    const { key, alg, isEcdsa } = await importPasskeyPrivateKey(privateJwkStr);
+    const clientDataStr = JSON.stringify({
+      type: 'webauthn.get',
+      challenge: challengeB64Url,
+      origin,
+      crossOrigin: Boolean(crossOrigin),
+    });
+    const clientDataBytes = new TextEncoder().encode(clientDataStr);
+    const clientDataHash = await sha256Bytes(clientDataBytes);
+
+    const rpIdHash = await sha256Bytes(new TextEncoder().encode(resolvedRpId));
+    // Flags: UP (0x01) | UV (0x04) | BE (0x08) | BS (0x10) = 0x1D
+    const authData = new Uint8Array(37);
+    authData.set(rpIdHash, 0);
+    authData[32] = 0x1d;
+    // signCount = 0 (bytes 33..36 already zero)
+
+    const sigInput = new Uint8Array(authData.length + clientDataHash.length);
+    sigInput.set(authData, 0);
+    sigInput.set(clientDataHash, authData.length);
+
+    const rawSig = new Uint8Array(await crypto.subtle.sign(alg, key, sigInput));
+    const sigBytes = isEcdsa ? p1363ToDer(rawSig) : rawSig;
+
+    return {
+      id: credentialIdB64Url,
+      rawIdB64u: credentialIdB64Url,
+      clientDataJsonB64u: b64UrlEnc(clientDataBytes),
+      authenticatorDataB64u: b64UrlEnc(authData),
+      signatureB64u: b64UrlEnc(sigBytes),
+      userHandleB64u: userHandleB64Url || '',
+    };
+  }
+
   const exportsObj = {
     PBKDF2_ITERS,
     b64Enc,
@@ -279,11 +659,18 @@
     ecdhSealToPublicKey,
     ecdhOpenWithPrivateKey,
     extractRegistrableDomain,
+    extractAndroidAppDomain,
     urlMatchesOrigin,
+    matchLoginForUrl,
     parseTotpSecret,
     computeTotp,
     generatePassword,
     generatePasskeyKeypair,
+    rpIdMatchesOrigin,
+    makePasskeyCredential,
+    signPasskeyAssertion,
+    p1363ToDer,
+    cborEncode,
   };
 
   globalThis.ChuteCrypto = exportsObj;

@@ -101,6 +101,16 @@ data class DecryptedVaultItem(
     val username: String get() = data.optString("username", "")
     val password: String get() = data.optString("password", "")
     val url: String get() = data.optString("url", "")
+    val urls: List<String>
+        get() {
+            val arr = data.optJSONArray("urls") ?: return emptyList()
+            return buildList(arr.length()) {
+                for (i in 0 until arr.length()) {
+                    val u = arr.optString(i, "").trim()
+                    if (u.isNotEmpty()) add(u)
+                }
+            }
+        }
     val totp: String get() = data.optString("totp", "")
     val cardholder: String get() = data.optString("cardholder", "")
     val cardNumber: String get() = data.optString("number", "")

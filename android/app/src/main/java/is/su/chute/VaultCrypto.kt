@@ -33,6 +33,15 @@ object VaultCrypto {
         "co.uk", "org.uk", "gov.uk", "ac.uk", "com.au", "net.au", "org.au",
         "co.jp", "ne.jp", "or.jp", "co.nz", "com.br", "com.mx", "co.za",
     )
+    private val REVERSE_DNS_ROOTS = setOf("com", "org", "net", "io", "edu", "gov")
+    private val COMMON_WEB_TLDS = setOf(
+        "com", "org", "net", "io", "dev", "app", "ai", "co", "is", "uk", "de",
+        "fr", "jp", "au", "ca", "us", "edu", "gov", "me", "tv", "gg", "xyz",
+        "info", "biz", "cloud", "tech", "site", "online", "sh", "so", "to",
+    )
+    private val GENERIC_TITLE_LABELS = setOf(
+        "www", "app", "web", "mail", "login", "auth", "sso", "api", "com", "org", "net", "account",
+    )
 
     fun b64Enc(bytes: ByteArray): String = Base64.getEncoder().encodeToString(bytes)
 
@@ -314,39 +323,166 @@ object VaultCrypto {
         return lastTwo
     }
 
-    /** Strict eTLD+1 matching — blocks phishing subdomains like github.com.evil.com. */
-    fun urlMatchesOrigin(storedUrl: String, pageOrDomain: String): Boolean {
-        val s = storedUrl.trim()
+    fun extractAndroidAppDomain(raw: String): String? {
+        val s = raw.trim()
+        if (s.isEmpty()) return null
+        val pkg = when {
+            s.startsWith("androidapp://", ignoreCase = true) -> {
+                s.substring("androidapp://".length)
+                    .split('/', '?', '#', ' ', '\t')[0]
+                    .lowercase(Locale.US)
+                    .trimEnd('.')
+            }
+            !s.contains("://") && !s.contains('/') && !s.any { it.isWhitespace() } -> {
+                val lower = s.lowercase(Locale.US).trimEnd('.')
+                val parts = lower.split('.')
+                if (parts.size >= 3 &&
+                    parts[0] in REVERSE_DNS_ROOTS &&
+                    parts.last() !in COMMON_WEB_TLDS &&
+                    parts.all { it.matches(Regex("[a-z0-9_-]+")) }
+                ) lower else ""
+            }
+            else -> ""
+        }
+        if (pkg.isEmpty()) return null
+        val parts = pkg.split('.').filter { it.isNotEmpty() }
+        if (parts.size < 2) return null
+        if (parts.size >= 3 && parts[0].length == 2 && parts[1] in setOf("co", "org", "com")) {
+            return "${parts[2]}.${parts[1]}.${parts[0]}"
+        }
+        return "${parts[1]}.${parts[0]}"
+    }
+
+    private fun splitCandidateUrls(raw: String): List<String> {
+        if (raw.isBlank()) return emptyList()
+        val out = mutableListOf<String>()
+        for (part in raw.split(Regex("[\\r\\n,;]+"))) {
+            val t = part.trim()
+            if (t.isEmpty()) continue
+            for (sub in t.split(Regex("\\s+(?=(?:https?|androidapp|ssh|git)://)", RegexOption.IGNORE_CASE))) {
+                val clean = sub.trim()
+                if (clean.isNotEmpty()) out.add(clean)
+            }
+        }
+        return out
+    }
+
+    private fun extractHostFromCandidate(raw: String): String {
+        val s = raw.trim()
+        if (s.isEmpty()) return ""
+        extractAndroidAppDomain(s)?.let { return it }
+        if (Regex("^(javascript|data|file|about|mailto):", RegexOption.IGNORE_CASE).containsMatchIn(s)) return ""
+        Regex("^[^@\\s:/]+@([a-z0-9.-]+\\.[a-z]{2,}):", RegexOption.IGNORE_CASE).find(s)?.let {
+            return it.groupValues[1].lowercase(Locale.US).trimEnd('.')
+        }
+        return runCatching {
+            val normalized = if (Regex("^[a-z][a-z0-9+.-]*://", RegexOption.IGNORE_CASE).containsMatchIn(s)) {
+                s.replace(Regex("^(ssh|git|ftp|sftp)://", RegexOption.IGNORE_CASE), "https://")
+            } else {
+                "https://${s.trimStart('/')}"
+            }
+            val u = URI(normalized)
+            val scheme = u.scheme?.lowercase(Locale.US) ?: "https"
+            if (scheme != "http" && scheme != "https") "" else u.host?.lowercase(Locale.US)?.trimEnd('.').orEmpty()
+        }.getOrDefault("")
+    }
+
+    private fun parsePageHost(pageOrDomain: String): String {
         val p = pageOrDomain.trim()
-        if (s.isEmpty() || p.isEmpty()) return false
+        if (p.isEmpty()) return ""
         return runCatching {
             val pageUri = URI(if (p.contains("://")) p else "https://$p")
             val scheme = pageUri.scheme?.lowercase(Locale.US) ?: "https"
-            if (scheme != "http" && scheme != "https") return false
-            val pageHost = pageUri.host?.lowercase(Locale.US) ?: return false
-
-            val candUri = URI(if (s.contains("://")) s else "https://$s")
-            val candHost = candUri.host?.lowercase(Locale.US) ?: return false
-
-            if (pageHost == candHost) return true
-            val pageReg = extractRegistrableDomain(pageHost)
-            val candReg = extractRegistrableDomain(candHost)
-            pageReg.isNotEmpty() && pageReg == candReg
-        }.getOrDefault(false)
+            if (scheme != "http" && scheme != "https") "" else pageUri.host?.lowercase(Locale.US)?.trimEnd('.').orEmpty()
+        }.getOrDefault("")
     }
 
-    /** Matches an Android app package name (e.g. com.github.android) against a stored domain. */
+    /** Strict eTLD+1 matching — blocks phishing subdomains like github.com.evil.com. */
+    fun urlMatchesOrigin(storedUrl: String, pageOrDomain: String): Boolean {
+        if (storedUrl.isBlank() || pageOrDomain.isBlank()) return false
+        val pageHost = parsePageHost(pageOrDomain)
+        if (pageHost.isEmpty()) return false
+        val pageReg = extractRegistrableDomain(pageHost)
+        for (tok in splitCandidateUrls(storedUrl)) {
+            val candHost = extractHostFromCandidate(tok)
+            if (candHost.isEmpty()) continue
+            if (pageHost == candHost) return true
+            val candReg = extractRegistrableDomain(candHost)
+            if (pageReg.isNotEmpty() && candReg.isNotEmpty() && pageReg == candReg) return true
+        }
+        return false
+    }
+
+    /** Matches an Android app package name (e.g. com.github.android) against a stored domain or androidapp:// URI. */
     fun packageMatchesDomain(storedUrl: String, packageName: String): Boolean {
         val pkg = packageName.trim().lowercase(Locale.US)
         if (pkg.isEmpty() || storedUrl.isBlank()) return false
-        val host = runCatching {
-            val s = storedUrl.trim()
-            URI(if (s.contains("://")) s else "https://$s").host?.lowercase(Locale.US)
-        }.getOrNull() ?: return false
-        val reg = extractRegistrableDomain(host)
-        val label = reg.substringBefore('.')
-        if (label.length < 3) return false
-        val pkgParts = pkg.split('.')
-        return pkgParts.any { it == label }
+        for (tok in splitCandidateUrls(storedUrl)) {
+            val clean = tok.lowercase(Locale.US).removePrefix("androidapp://").substringBefore('/').trimEnd('.')
+            if (clean == pkg) return true
+            val host = extractHostFromCandidate(tok)
+            if (host.isEmpty()) continue
+            val reg = extractRegistrableDomain(host)
+            val label = reg.substringBefore('.')
+            if (label.length >= 3 && pkg.split('.').any { it == label }) return true
+        }
+        return false
+    }
+
+    /**
+     * Matches a login item against a web domain using primary url, extra urls,
+     * androidapp:// reverse-DNS mapping, or (only when unbound to another site) title match.
+     * Returns 2 for URL match, 1 for title match, 0 for no match.
+     */
+    fun matchLoginForWebDomain(title: String, url: String, extraUrls: List<String>, webDomain: String): Int {
+        val pageHost = parsePageHost(webDomain)
+        if (pageHost.isEmpty()) return 0
+        val allUrls = buildList {
+            if (url.isNotBlank()) add(url)
+            addAll(extraUrls.filter { it.isNotBlank() })
+        }
+        var hasBoundHost = false
+        for (u in allUrls) {
+            if (urlMatchesOrigin(u, pageHost)) return 2
+            if (splitCandidateUrls(u).any { extractHostFromCandidate(it).isNotEmpty() }) {
+                hasBoundHost = true
+            }
+        }
+        val t = title.trim()
+        if (!hasBoundHost && t.isNotEmpty()) {
+            if (!t.any { it.isWhitespace() } && t.contains('.') && urlMatchesOrigin(t, pageHost)) {
+                return 2
+            }
+            val brand = extractRegistrableDomain(pageHost).substringBefore('.')
+            if (brand.length >= 3 && brand !in GENERIC_TITLE_LABELS) {
+                val titleNorm = t.lowercase(Locale.US).replace(Regex("[^a-z0-9]+"), " ").trim()
+                val titleCompact = t.lowercase(Locale.US).replace(Regex("[^a-z0-9]+"), "")
+                val firstWord = titleNorm.substringBefore(' ')
+                if (titleNorm == brand || titleCompact == brand || firstWord == brand) return 1
+            }
+        }
+        return 0
+    }
+
+    /** Matches a login item against an Android app package name (e.g. com.github.android). */
+    fun matchLoginForPackage(title: String, url: String, extraUrls: List<String>, packageName: String): Int {
+        val pkg = packageName.trim().lowercase(Locale.US)
+        if (pkg.isEmpty()) return 0
+        val allUrls = buildList {
+            if (url.isNotBlank()) add(url)
+            addAll(extraUrls.filter { it.isNotBlank() })
+        }
+        var hasBoundHost = false
+        for (u in allUrls) {
+            if (packageMatchesDomain(u, pkg)) return 2
+            if (splitCandidateUrls(u).any { extractHostFromCandidate(it).isNotEmpty() }) {
+                hasBoundHost = true
+            }
+        }
+        val reversedDomain = extractAndroidAppDomain("androidapp://$pkg") ?: return 0
+        if (!hasBoundHost && title.isNotBlank()) {
+            return matchLoginForWebDomain(title, "", emptyList(), reversedDomain)
+        }
+        return 0
     }
 }

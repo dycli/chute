@@ -96,6 +96,21 @@ class VaultCryptoTest {
         assertFalse(VaultCrypto.urlMatchesOrigin("https://github.com", "javascript:alert(1)"))
 
         assertTrue(VaultCrypto.packageMatchesDomain("https://github.com", "com.github.android"))
+        assertTrue(VaultCrypto.packageMatchesDomain("androidapp://com.github.android", "com.github.android"))
         assertFalse(VaultCrypto.packageMatchesDomain("https://github.com", "com.evil.app"))
+
+        // Reverse-DNS Android packages, multi-URLs, and unbound title matching
+        assertTrue(VaultCrypto.urlMatchesOrigin("androidapp://com.github.android", "github.com"))
+        assertTrue(VaultCrypto.urlMatchesOrigin("com.github.android", "github.com"))
+        assertTrue(VaultCrypto.urlMatchesOrigin("com.openai.chatgpt", "chatgpt.openai.com"))
+        assertFalse(VaultCrypto.urlMatchesOrigin("androidapp://com.evil.github", "github.com"))
+        assertTrue(VaultCrypto.urlMatchesOrigin("https://gist.github.com, https://api.github.com", "github.com"))
+        assertEquals(2, VaultCrypto.matchLoginForWebDomain("GitHub", "https://github.com/login", emptyList(), "github.com"))
+        assertEquals(2, VaultCrypto.matchLoginForWebDomain("Work", "https://example.org", listOf("https://github.com"), "github.com"))
+        assertEquals(1, VaultCrypto.matchLoginForWebDomain("GitHub Work", "", emptyList(), "github.com"))
+        assertEquals(0, VaultCrypto.matchLoginForWebDomain("GitHub", "https://gitlab.com", emptyList(), "github.com"))
+        assertEquals(0, VaultCrypto.matchLoginForWebDomain("GitHub", "", emptyList(), "github.com.evil.com"))
+        assertEquals(2, VaultCrypto.matchLoginForPackage("GitHub", "https://github.com", emptyList(), "com.github.android"))
+        assertEquals(1, VaultCrypto.matchLoginForPackage("GitHub", "", emptyList(), "com.github.android"))
     }
 }

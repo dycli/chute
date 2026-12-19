@@ -834,14 +834,14 @@
   </div>
 </div>
 
-<!-- IMPORT MODAL (1Password CSV, Bitwarden JSON, KeePass CSV, .chute-vault) -->
+<!-- IMPORT MODAL (KeePass XML, 1Password CSV, Bitwarden JSON, KeePass CSV, .chute-vault) -->
 <div class="overlay" id="importOverlay">
   <div class="modal">
     <h2>Import into Vault</h2>
-    <p class="hint">Runs 100% locally in your browser — plaintext never leaves your device. Supports 1Password CSV, Bitwarden JSON, KeePass CSV, or Chute <code>.chute-vault</code> backups.</p>
+    <p class="hint">Runs 100% locally in your browser — plaintext never leaves your device. For KeePassXC / KeePassDX, export as <strong>KeePass XML (2.x)</strong> (<code>.xml</code>) so cards, passkeys, 2FA, SSH/API keys, and custom fields are all preserved (CSV drops them). Also supports Bitwarden JSON, 1Password CSV, and <code>.chute-vault</code> backups; existing duplicates are skipped automatically.</p>
     <div class="field">
       <label for="importFile">Select Export File</label>
-      <input id="importFile" type="file" accept=".csv,.json,.chute-vault">
+      <input id="importFile" type="file" accept=".xml,.csv,.json,.chute-vault">
     </div>
     <div class="field hidden" id="importBackupPassWrap">
       <label for="importBackupPass">Backup Passphrase (for .chute-vault)</label>
@@ -2245,7 +2245,7 @@
     toast('Downloaded single-file encrypted backup');
   };
 
-  // Importer (1Password CSV, Bitwarden JSON, KeePass CSV, .chute-vault)
+  // Importer (KeePass 2.x XML, Bitwarden JSON, 1Password/KeePass CSV, .chute-vault)
   $('vaultImportBtn').onclick = () => { $('importFile').value = ''; $('importBackupPassWrap').classList.add('hidden'); $('importOverlay').classList.add('open'); };
   $('closeImportBtn').onclick = () => $('importOverlay').classList.remove('open');
   $('importFile').onchange = () => {
@@ -2270,42 +2270,440 @@
     if (cell || row.length) { row.push(cell); rows.push(row); }
     return rows;
   }
+
+  async function pemToJwkString(pem) {
+    if (!pem || typeof pem !== 'string') return '';
+    const trimmed = pem.trim();
+    if (trimmed.startsWith('{')) return trimmed;
+    const b64 = trimmed.replace(/-----[^-]+-----/g, '').replace(/\s+/g, '');
+    if (!b64) return trimmed;
+    let der;
+    try { der = b64Dec(b64); } catch (_) { return trimmed; }
+    const algs = [
+      { name: 'ECDSA', namedCurve: 'P-256' },
+      { name: 'ECDSA', namedCurve: 'P-384' },
+      { name: 'Ed25519' },
+      { name: 'RSASSA-PKCS1-v1_5', hash: 'SHA-256' },
+    ];
+    for (const alg of algs) {
+      try {
+        const key = await crypto.subtle.importKey('pkcs8', der, alg, true, ['sign']);
+        return JSON.stringify(await crypto.subtle.exportKey('jwk', key));
+      } catch (_) {}
+    }
+    return trimmed;
+  }
+
+  function parseExpiry(raw) {
+    const s = (raw || '').trim();
+    if (!s) return { month: '', year: '' };
+    let m = s.match(/^(\d{1,2})\s*[\/\-]\s*(\d{2,4})$/);
+    if (m) {
+      const mo = m[1].padStart(2, '0');
+      const yr = m[2].length === 2 ? '20' + m[2] : m[2];
+      return { month: mo, year: yr };
+    }
+    m = s.match(/^(\d{4})\s*[\/\-]\s*(\d{1,2})(?:[\/\-]\d{1,2})?$/);
+    if (m) return { month: m[2].padStart(2, '0'), year: m[1] };
+    return { month: '', year: '' };
+  }
+
+  function looksLikeCardNumber(v) {
+    const d = (v || '').replace(/[\s\-]/g, '');
+    return /^\d{13,19}$/.test(d);
+  }
+
+  function appendExtraNotes(base, folder, extras) {
+    const parts = [];
+    if (base && base.trim()) parts.push(base.trim());
+    if (folder) parts.push(`Folder: ${folder}`);
+    for (const [k, v] of extras) {
+      if (v && String(v).trim()) parts.push(`${k}: ${String(v).trim()}`);
+    }
+    return parts.join('\n');
+  }
+
+  async function parseKeePassXml(xmlText) {
+    const doc = new DOMParser().parseFromString(xmlText, 'application/xml');
+    if (doc.querySelector('parsererror')) throw new Error('Invalid KeePass XML file');
+    const recycleUuid = (doc.querySelector('Meta > RecycleBinUUID')?.textContent || '').trim();
+
+    // Optional binary attachments pool (<Meta><Binaries><Binary ID="..."></Binary>)
+    const binPool = new Map();
+    for (const b of doc.querySelectorAll('Meta > Binaries > Binary')) {
+      const id = b.getAttribute('ID');
+      if (!id) continue;
+      binPool.set(id, { compressed: b.getAttribute('Compressed') === 'True', b64: (b.textContent || '').trim() });
+    }
+    async function decodeAttachmentText(refId) {
+      const entry = binPool.get(refId);
+      if (!entry || !entry.b64) return '';
+      try {
+        let bytes = b64Dec(entry.b64);
+        if (entry.compressed && typeof DecompressionStream !== 'undefined') {
+          const ds = new DecompressionStream('gzip');
+          const ab = await new Response(new Blob([bytes]).stream().pipeThrough(ds)).arrayBuffer();
+          bytes = new Uint8Array(ab);
+        }
+        return new TextDecoder().decode(bytes);
+      } catch (_) { return ''; }
+    }
+
+    const out = [];
+    async function walkGroup(groupEl, pathParts) {
+      const uuid = (Array.from(groupEl.children).find(c => c.tagName === 'UUID')?.textContent || '').trim();
+      const gName = (Array.from(groupEl.children).find(c => c.tagName === 'Name')?.textContent || '').trim();
+      if (recycleUuid && uuid === recycleUuid) return;
+      if (/^(recycle bin|trash|deleted)$/i.test(gName)) return;
+      const curPath = gName && pathParts.length === 0 && /^(root|database)$/i.test(gName) ? [] : (gName ? [...pathParts, gName] : pathParts);
+      const folderStr = curPath.join(' / ');
+
+      for (const child of Array.from(groupEl.children)) {
+        if (child.tagName === 'Group') {
+          await walkGroup(child, curPath);
+        } else if (child.tagName === 'Entry') {
+          const fields = new Map(); // lowerKey -> { key, val }
+          const rawPairs = [];
+          for (const strEl of Array.from(child.children).filter(c => c.tagName === 'String')) {
+            const k = (strEl.querySelector(':scope > Key')?.textContent || '').trim();
+            const v = (strEl.querySelector(':scope > Value')?.textContent || '');
+            if (!k) continue;
+            rawPairs.push([k, v]);
+            if (!fields.has(k.toLowerCase())) fields.set(k.toLowerCase(), { key: k, val: v });
+          }
+          const getF = (...names) => {
+            for (const n of names) {
+              const hit = fields.get(n.toLowerCase());
+              if (hit && hit.val.trim()) return hit.val.trim();
+            }
+            return '';
+          };
+          const consumed = new Set();
+          const takeF = (...names) => {
+            for (const n of names) {
+              const lc = n.toLowerCase();
+              const hit = fields.get(lc);
+              if (hit && hit.val.trim()) { consumed.add(lc); return hit.val.trim(); }
+            }
+            return '';
+          };
+
+          const title = takeF('Title') || 'Imported';
+          const username = takeF('UserName', 'Username', 'Email');
+          const password = takeF('Password');
+          let url = takeF('URL', 'Website');
+          const extraUrls = [];
+          for (const [k, v] of rawPairs) {
+            if (/^(kp2a_url_\d+|url_\d+|additional.?urls?|alt.?url|webseite)$/i.test(k) && v.trim()) {
+              consumed.add(k.toLowerCase());
+              for (const u of v.split(/[\r\n,;]+/).map(s => s.trim()).filter(Boolean)) extraUrls.push(u);
+            }
+          }
+          if ((!url || /^androidapp:\/\//i.test(url)) && extraUrls.length) {
+            const webIdx = extraUrls.findIndex(u => /^https?:\/\//i.test(u));
+            if (webIdx >= 0) {
+              const promoted = extraUrls.splice(webIdx, 1)[0];
+              if (url) extraUrls.unshift(url);
+              url = promoted;
+            }
+          }
+          const baseNotes = takeF('Notes');
+
+          // TOTP (otpauth URI, KeePassXC TOTP Seed, or KeePass 2.x TimeOtp-Secret-Base32)
+          let totp = takeF('otp', 'TOTP', 'otpauth');
+          if (!totp) {
+            const seed = takeF('TOTP Seed', 'TimeOtp-Secret-Base32');
+            if (seed) {
+              const period = takeF('TimeOtp-Period') || '30';
+              const digits = takeF('TimeOtp-Length') || '6';
+              totp = /^otpauth:\/\//i.test(seed)
+                ? seed
+                : `otpauth://totp/${encodeURIComponent(title)}?secret=${encodeURIComponent(seed.replace(/\s+/g, ''))}&period=${period}&digits=${digits}`;
+            }
+            takeF('TOTP Settings', 'TimeOtp-Algorithm');
+          }
+
+          // Passkeys (KeePassXC / KeePassDX KPEX_PASSKEY_* attributes)
+          const pkCredId = takeF('KPEX_PASSKEY_CREDENTIAL_ID', 'passkey_credential_id', 'credential_id');
+          const pkPrivPem = takeF('KPEX_PASSKEY_PRIVATE_KEY_PEM', 'passkey_private_key_pem', 'private_jwk');
+          const pkRp = takeF('KPEX_PASSKEY_RELYING_PARTY', 'passkey_relying_party', 'rp_id');
+          const pkUser = takeF('KPEX_PASSKEY_USERNAME', 'passkey_username') || username;
+          const pkHandle = takeF('KPEX_PASSKEY_USER_HANDLE', 'passkey_user_handle');
+          takeF('KPEX_PASSKEY_FLAG_BE', 'KPEX_PASSKEY_FLAG_BS', 'KPEX_PASSKEY_ORIGIN');
+
+          // Check attachments for SSH keys
+          let attPrivSsh = '', attPubSsh = '';
+          for (const binEl of Array.from(child.children).filter(c => c.tagName === 'Binary')) {
+            const bName = (binEl.querySelector(':scope > Key')?.textContent || '').trim();
+            const ref = binEl.querySelector(':scope > Value')?.getAttribute('Ref');
+            if (!ref) continue;
+            if (/\.(pub|pem|key)$|^id_(ed25519|rsa|ecdsa)/i.test(bName)) {
+              const txt = await decodeAttachmentText(ref);
+              if (/BEGIN [A-Z0-9 ]*PRIVATE KEY/.test(txt)) attPrivSsh = txt.trim();
+              else if (/^ssh-(ed25519|rsa|ecdsa)|^ecdsa-sha2-/i.test(txt.trim())) attPubSsh = txt.trim();
+            }
+          }
+
+          // Card fields
+          const cardNumRaw = takeF('Card Number', 'CardNumber', 'card_number', 'Number', 'CCNumber', 'Credit Card Number', 'PAN', 'Card #');
+          const cardCvv = takeF('CVV', 'CVC', 'CSC', 'CVV2', 'Security Code', 'Card Security Code', 'Verification Number', 'Code');
+          const cardHolder = takeF('Cardholder', 'Cardholder Name', 'Card Holder', 'Name on Card', 'Owner');
+          let expMonth = takeF('Exp Month', 'Expiry Month', 'Expiration Month', 'exp_month', 'Month');
+          let expYear = takeF('Exp Year', 'Expiry Year', 'Expiration Year', 'exp_year', 'Year');
+          const expCombined = takeF('Expiry', 'Expiration', 'Expiration Date', 'Expiry Date', 'Valid Thru', 'Exp', 'Exp Date');
+          if ((!expMonth || !expYear) && expCombined) {
+            const pe = parseExpiry(expCombined);
+            if (!expMonth) expMonth = pe.month;
+            if (!expYear) expYear = pe.year;
+          }
+          const cardBank = takeF('Bank', 'Bank Name', 'Issuer', 'Issuing Bank');
+          const cardAddr = takeF('Billing Address', 'Address');
+          const cardPin = takeF('PIN', 'Card PIN');
+
+          // SSH key fields
+          const sshPriv = takeF('Private Key', 'SSH Private Key', 'private_key')
+            || attPrivSsh
+            || (/BEGIN [A-Z0-9 ]*PRIVATE KEY/.test(baseNotes) ? baseNotes : '');
+          const sshPub = takeF('Public Key', 'SSH Public Key', 'public_key') || attPubSsh;
+
+          // API key fields
+          const apiSecret = takeF('API Key', 'API_KEY', 'ApiKey', 'API Secret', 'Secret Key', 'Access Token', 'Token', 'Bearer Token', 'Secret');
+          const apiProvider = takeF('Provider', 'Service');
+          const apiEndpoint = takeF('Endpoint', 'Base URL', 'API URL');
+
+          // Collect all remaining custom fields so NOTHING is silently lost
+          const extras = [];
+          if (cardPin) extras.push(['PIN', cardPin]);
+          for (const [k, v] of rawPairs) {
+            if (!consumed.has(k.toLowerCase()) && v.trim()) extras.push([k, v]);
+          }
+          const fullNotes = appendExtraNotes(baseNotes, folderStr, extras);
+
+          // 1) Passkey item (emitted alongside login if entry also has password/TOTP)
+          const hasPasskey = !!(pkCredId || pkPrivPem || pkRp);
+          if (hasPasskey) {
+            const jwk = await pemToJwkString(pkPrivPem);
+            out.push({
+              kind: 'passkey',
+              title,
+              rp_id: pkRp || (() => { try { return new URL(/^https?:\/\//i.test(url) ? url : 'https://' + url).hostname; } catch (_) { return url; } })(),
+              user_name: pkUser,
+              credential_id: pkCredId,
+              user_handle: pkHandle,
+              private_jwk: jwk,
+              notes: fullNotes,
+            });
+          }
+
+          // 2) Card item
+          const inCardFolder = /\b(card|cards|credit|debit|payment|wallet)\b/i.test(folderStr);
+          const inferredCardNum = cardNumRaw
+            || (inCardFolder && looksLikeCardNumber(username) ? username : '')
+            || (inCardFolder && looksLikeCardNumber(password) ? password : '');
+          const isCard = !!(inferredCardNum || cardCvv || expCombined || (expMonth && expYear));
+          if (isCard) {
+            const num = inferredCardNum || cardNumRaw || '';
+            const holder = cardHolder || (!looksLikeCardNumber(username) ? username : '');
+            const cvv = cardCvv || (inCardFolder && /^\d{3,4}$/.test(password) ? password : '');
+            out.push({
+              kind: 'card',
+              title,
+              cardholder: holder,
+              number: num,
+              brand: cardBrand(num),
+              exp_month: expMonth,
+              exp_year: expYear,
+              cvv,
+              billing_address: cardAddr,
+              bank_name: cardBank,
+              notes: fullNotes,
+            });
+            continue;
+          }
+
+          // 3) SSH Key item
+          if (sshPriv || sshPub) {
+            out.push({
+              kind: 'ssh_key',
+              title,
+              public_key: sshPub,
+              private_key: sshPriv,
+              notes: sshPriv === baseNotes ? appendExtraNotes('', folderStr, extras) : fullNotes,
+            });
+            continue;
+          }
+
+          // 4) API Key item
+          const inApiFolder = /\b(api|tokens?|secrets?|keys?)\b/i.test(folderStr);
+          if (apiSecret || (inApiFolder && password && !username)) {
+            out.push({
+              kind: 'api_key',
+              title,
+              provider: apiProvider || title,
+              endpoint: apiEndpoint || url,
+              secret: apiSecret || password,
+              env_map: {},
+              notes: fullNotes,
+            });
+            continue;
+          }
+
+          // 5) Login item (skip if this entry was ONLY a passkey with no password/totp)
+          if (password || username || url || extraUrls.length || totp) {
+            if (!hasPasskey || password || totp) {
+              const loginObj = { kind: 'login', title, username, password, url, totp, notes: fullNotes };
+              if (extraUrls.length) loginObj.urls = extraUrls;
+              out.push(loginObj);
+            }
+          } else if (fullNotes && !hasPasskey) {
+            // 6) Secure Note fallback
+            out.push({ kind: 'note', title, notes: fullNotes });
+          }
+        }
+      }
+    }
+
+    const rootGroup = doc.querySelector('KeePassFile > Root > Group') || doc.querySelector('Root > Group');
+    if (!rootGroup) throw new Error('No <Root><Group> found — export as KeePass XML (2.x)');
+    await walkGroup(rootGroup, []);
+    return out;
+  }
+
+  function itemFingerprint(kind, d) {
+    const norm = s => String(s || '').trim().toLowerCase();
+    if (kind === 'passkey') return `passkey|${norm(d.rp_id)}|${norm(d.credential_id) || norm(d.user_name) || norm(d.title)}`;
+    if (kind === 'card') {
+      const last4 = String(d.number || '').replace(/\D/g, '').slice(-4);
+      return `card|${norm(d.title)}|${last4}`;
+    }
+    if (kind === 'login') return `login|${norm(d.title)}|${norm(d.username)}|${norm(d.url)}`;
+    if (kind === 'api_key') return `api_key|${norm(d.title)}|${norm(d.provider)}`;
+    if (kind === 'ssh_key') return `ssh_key|${norm(d.title)}`;
+    return `${kind}|${norm(d.title)}`;
+  }
+
   $('runImportBtn').onclick = async () => {
     const f = $('importFile').files[0];
     if (!f) return;
     try {
       const text = await f.text();
+      const lname = f.name.toLowerCase();
       const toImport = [];
-      if (f.name.endsWith('.chute-vault')) {
+      if (lname.endsWith('.chute-vault')) {
         const b = JSON.parse(text);
         const key = await deriveMasterKey($('importBackupPass').value, b64Dec(b.salt), b.kdf_iters || PBKDF2_ITERS);
         const plain = JSON.parse(new TextDecoder().decode(await aesDecrypt(key, b.nonce, 'chute-vault-backup-v1', b.ciphertext)));
         for (const v of (plain.vaults || [])) for (const it of (v.items || [])) toImport.push(it);
-      } else if (f.name.endsWith('.json')) {
+      } else if (lname.endsWith('.xml') || text.trimStart().startsWith('<?xml') || text.trimStart().startsWith('<KeePassFile')) {
+        const parsed = await parseKeePassXml(text);
+        toImport.push(...parsed);
+      } else if (lname.endsWith('.json')) {
         const j = JSON.parse(text);
+        const folderMap = new Map((j.folders || []).map(fl => [fl.id, fl.name]));
         for (const it of (j.items || [])) {
-          if (it.login) toImport.push({ kind: 'login', title: it.name, username: it.login.username || '', password: it.login.password || '', url: (it.login.uris && it.login.uris[0] && it.login.uris[0].uri) || '', totp: it.login.totp || '', notes: it.notes || '' });
-          else if (it.card) toImport.push({ kind: 'card', title: it.name, cardholder: it.card.cardholderName || '', number: it.card.number || '', brand: cardBrand(it.card.number), exp_month: it.card.expMonth || '', exp_year: it.card.expYear || '', cvv: it.card.code || '', notes: it.notes || '' });
-          else toImport.push({ kind: 'note', title: it.name || 'Imported Note', notes: it.notes || '' });
+          const folder = it.folderId ? (folderMap.get(it.folderId) || '') : '';
+          const extras = (it.fields || []).map(fl => [fl.name, fl.value]);
+          const fullNotes = appendExtraNotes(it.notes || '', folder, extras);
+          if (it.login) {
+            const allUris = (it.login.uris || []).map(u => (u && u.uri || '').trim()).filter(Boolean);
+            const url = allUris[0] || '';
+            const extraUris = allUris.slice(1);
+            if (it.login.password || it.login.username || it.login.totp || !(it.login.fido2Credentials && it.login.fido2Credentials.length)) {
+              const loginObj = { kind: 'login', title: it.name || 'Imported', username: it.login.username || '', password: it.login.password || '', url, totp: it.login.totp || '', notes: fullNotes };
+              if (extraUris.length) loginObj.urls = extraUris;
+              toImport.push(loginObj);
+            }
+            for (const pk of (it.login.fido2Credentials || [])) {
+              toImport.push({
+                kind: 'passkey',
+                title: it.name || pk.rpName || pk.rpId || 'Passkey',
+                rp_id: pk.rpId || '',
+                user_name: pk.userName || it.login.username || '',
+                credential_id: pk.credentialId || '',
+                user_handle: pk.userHandle || '',
+                private_jwk: pk.keyValue || '',
+                notes: fullNotes,
+              });
+            }
+          } else if (it.card) {
+            toImport.push({ kind: 'card', title: it.name || 'Card', cardholder: it.card.cardholderName || '', number: it.card.number || '', brand: it.card.brand || cardBrand(it.card.number), exp_month: it.card.expMonth || '', exp_year: it.card.expYear || '', cvv: it.card.code || '', notes: fullNotes });
+          } else if (it.sshKey) {
+            toImport.push({ kind: 'ssh_key', title: it.name || 'SSH Key', public_key: it.sshKey.publicKey || '', private_key: it.sshKey.privateKey || '', notes: fullNotes });
+          } else if (it.identity) {
+            const idPairs = Object.entries(it.identity).filter(([, v]) => v);
+            toImport.push({ kind: 'note', title: it.name || 'Identity', notes: appendExtraNotes(it.notes || '', folder, [...idPairs, ...extras]) });
+          } else {
+            toImport.push({ kind: 'note', title: it.name || 'Imported Note', notes: fullNotes });
+          }
         }
       } else {
         const rows = parseCsv(text);
         if (rows.length > 1) {
           const hdr = rows[0].map(h => h.trim().toLowerCase());
           const idx = names => names.map(n => hdr.indexOf(n)).find(i => i >= 0) ?? -1;
-          const iTitle = idx(['title', 'name']), iUser = idx(['username', 'login_username', 'email']), iPass = idx(['password', 'login_password']), iUrl = idx(['url', 'website', 'login_uri']), iTotp = idx(['totp', 'otpauth', 'login_totp']), iNotes = idx(['notes', 'note']);
+          const iTitle = idx(['title', 'name']), iUser = idx(['username', 'login_username', 'email']), iPass = idx(['password', 'login_password']), iUrl = idx(['url', 'website', 'login_uri']), iTotp = idx(['totp', 'otpauth', 'login_totp', 'otp']), iNotes = idx(['notes', 'note']), iGroup = idx(['group', 'folder']), iType = idx(['type', 'kind']);
+          const iCardNum = idx(['card number', 'number', 'ccnumber']), iCvv = idx(['cvv', 'cvc', 'code', 'security code']), iExp = idx(['expiry', 'expiration', 'exp']), iHolder = idx(['cardholder', 'cardholder name']);
+          const knownCols = new Set([iTitle, iUser, iPass, iUrl, iTotp, iNotes, iGroup, iType, iCardNum, iCvv, iExp, iHolder].filter(i => i >= 0));
           for (const r of rows.slice(1)) {
-            toImport.push({ kind: 'login', title: r[iTitle] || 'Imported', username: r[iUser] || '', password: r[iPass] || '', url: r[iUrl] || '', totp: r[iTotp] || '', notes: r[iNotes] || '' });
+            const title = (iTitle >= 0 ? r[iTitle] : '') || 'Imported';
+            const group = iGroup >= 0 ? (r[iGroup] || '') : '';
+            const typeStr = (iType >= 0 ? (r[iType] || '') : '').toLowerCase();
+            if (/\b(recycle bin|trash)\b/i.test(group)) continue;
+            const extras = [];
+            for (let c = 0; c < hdr.length; c++) {
+              if (!knownCols.has(c) && r[c] && r[c].trim()) extras.push([rows[0][c].trim(), r[c].trim()]);
+            }
+            const fullNotes = appendExtraNotes(iNotes >= 0 ? (r[iNotes] || '') : '', group, extras);
+            const cNum = iCardNum >= 0 ? (r[iCardNum] || '') : '';
+            if (typeStr.includes('card') || cNum) {
+              const pe = parseExpiry(iExp >= 0 ? r[iExp] : '');
+              toImport.push({ kind: 'card', title, cardholder: iHolder >= 0 ? (r[iHolder] || '') : '', number: cNum, brand: cardBrand(cNum), exp_month: pe.month, exp_year: pe.year, cvv: iCvv >= 0 ? (r[iCvv] || '') : '', notes: fullNotes });
+            } else if (typeStr.includes('note') || (!(iPass >= 0 && r[iPass]) && !(iUser >= 0 && r[iUser]) && !(iUrl >= 0 && r[iUrl]) && fullNotes)) {
+              toImport.push({ kind: 'note', title, notes: fullNotes });
+            } else {
+              toImport.push({ kind: 'login', title, username: iUser >= 0 ? (r[iUser] || '') : '', password: iPass >= 0 ? (r[iPass] || '') : '', url: iUrl >= 0 ? (r[iUrl] || '') : '', totp: iTotp >= 0 ? (r[iTotp] || '') : '', notes: fullNotes });
+            }
           }
         }
       }
-      for (const item of toImport) {
-        await saveEncryptedVaultItem(activeVaultId, null, item.kind || 'login', item, 'never');
+
+      // Deduplicate against already-unlocked items in active vault (and upgrade logins missing TOTP/notes)
+      await loadVaultItems(activeVaultId);
+      const existingByFp = new Map();
+      for (const entry of (vaultItemsCache.get(activeVaultId) || [])) {
+        existingByFp.set(itemFingerprint(entry.env.kind, entry.data), entry);
       }
+
+      const counts = {};
+      let added = 0, updated = 0, skipped = 0;
+      for (const item of toImport) {
+        const kind = item.kind || 'login';
+        const fp = itemFingerprint(kind, item);
+        const ex = existingByFp.get(fp);
+        if (ex) {
+          // Upgrade existing login/item if import brings previously missing TOTP or richer notes
+          const needsUpgrade = (kind === 'login' && ((!ex.data.totp && item.totp) || ((item.notes || '').length > (ex.data.notes || '').length + 4)));
+          if (needsUpgrade) {
+            const merged = { ...ex.data, ...item, totp: ex.data.totp || item.totp || '', notes: (item.notes || '').length > (ex.data.notes || '').length ? item.notes : ex.data.notes };
+            await saveEncryptedVaultItem(activeVaultId, ex.env.id, kind, merged, ex.env.agent_policy || 'never');
+            updated++;
+          } else {
+            skipped++;
+          }
+          continue;
+        }
+        await saveEncryptedVaultItem(activeVaultId, null, kind, item, 'never');
+        existingByFp.set(fp, { env: { id: 'new', kind }, data: item });
+        counts[kind] = (counts[kind] || 0) + 1;
+        added++;
+      }
+
       $('importOverlay').classList.remove('open');
       await loadVaultItems(activeVaultId);
       renderVaultItems();
-      toast(`Imported & encrypted ${toImport.length} items`);
+      const summary = Object.entries(counts).map(([k, n]) => `${n} ${k.replace('_', ' ')}${n === 1 ? '' : 's'}`).join(', ');
+      const extra = [updated ? `updated ${updated}` : '', skipped ? `skipped ${skipped} dupes` : ''].filter(Boolean).join(', ');
+      toast(`Imported ${added}${summary ? ' (' + summary + ')' : ''}${extra ? ' · ' + extra : ''}`);
     } catch (e) { toast('Import failed: ' + e.message); }
   };
 

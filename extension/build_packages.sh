@@ -7,7 +7,7 @@ set -euo pipefail
 cd "$(dirname "$0")"
 mkdir -p dist
 
-SHARED=(compat.js crypto.js background.js content.js popup.html popup.js icons)
+SHARED=(compat.js crypto.js background.js content.js passkey-bridge.js popup.html popup.js icons)
 
 build_pkg() {
   local manifest="$1"
@@ -20,6 +20,8 @@ build_pkg() {
   done
   if [ "$manifest" = "manifest.json" ]; then
     cp sw.js "$tmp/"
+  else
+    cp inject-bridge.js "$tmp/"
   fi
   rm -f "$out"
   python3 -c "
