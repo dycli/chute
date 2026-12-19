@@ -1583,3 +1583,93 @@ async fn vault_e2ee_jit_approval_and_zero_exposure_secret_injection() {
         "secret value MUST be redacted from stdout: {stdout}"
     );
 }
+
+#[tokio::test]
+async fn multi_folder_sync_maps_prefixes_and_avoids_local_duplication() {
+    use chute::drive::Space;
+    use chute::sync::{SyncStateDb, SyncTarget, reconcile_target};
+
+    let srv = spawn_server(2 * 1024 * 1024, None).await;
+    let client = ChuteClient::new(srv.base_url.clone(), srv.token.clone(), "water".into()).unwrap();
+
+    let tmp = TempDir::new().unwrap();
+    let root_sync = tmp.path().join("chute").join("sync");
+    let wallpapers = tmp.path().join("wallpapers");
+    std::fs::create_dir_all(&root_sync).unwrap();
+    std::fs::create_dir_all(&wallpapers).unwrap();
+
+    // Local files in both folders.
+    std::fs::write(root_sync.join("readme.md"), "root doc").unwrap();
+    std::fs::write(wallpapers.join("bliss.png"), "png-bytes").unwrap();
+
+    let root_target = SyncTarget {
+        local_dir: root_sync.clone(),
+        space: Space::Sync,
+        remote_prefix: String::new(),
+        exclude_prefixes: vec!["wallpapers".to_owned()],
+    };
+    let wall_target = SyncTarget {
+        local_dir: wallpapers.clone(),
+        space: Space::Sync,
+        remote_prefix: "wallpapers".to_owned(),
+        exclude_prefixes: Vec::new(),
+    };
+
+    let data_dir = tmp.path().join("state");
+    let root_db = SyncStateDb::open(&root_target.state_db_path(&data_dir)).unwrap();
+    let wall_db = SyncStateDb::open(&wall_target.state_db_path(&data_dir)).unwrap();
+
+    // First pass: both local folders push cleanly to unified `sync` space.
+    let s1 = reconcile_target(&client, &root_target, &root_db)
+        .await
+        .unwrap();
+    let s2 = reconcile_target(&client, &wall_target, &wall_db)
+        .await
+        .unwrap();
+    assert_eq!(s1.pushed, 1);
+    assert_eq!(s2.pushed, 1);
+
+    // Server sees both `readme.md` and `wallpapers/bliss.png`.
+    let nodes = client
+        .drive_list(Space::Sync, None, true, None)
+        .await
+        .unwrap();
+    let paths: Vec<String> = nodes.into_iter().map(|n| n.path).collect();
+    assert!(paths.contains(&"readme.md".to_owned()), "paths={paths:?}");
+    assert!(
+        paths.contains(&"wallpapers/bliss.png".to_owned()),
+        "paths={paths:?}"
+    );
+
+    // Remote write into `wallpapers/sunset.png` and `top.txt`.
+    client
+        .drive_put_bytes(Space::Sync, "wallpapers/sunset.png", b"sunset")
+        .await
+        .unwrap();
+    client
+        .drive_put_bytes(Space::Sync, "top.txt", b"hello")
+        .await
+        .unwrap();
+
+    // Second pass: root sync pulls `top.txt` and MUST NOT duplicate `wallpapers/` locally!
+    let r1 = reconcile_target(&client, &root_target, &root_db)
+        .await
+        .unwrap();
+    let r2 = reconcile_target(&client, &wall_target, &wall_db)
+        .await
+        .unwrap();
+    assert_eq!(r1.pulled, 1);
+    assert_eq!(r2.pulled, 1);
+    assert_eq!(
+        std::fs::read_to_string(root_sync.join("top.txt")).unwrap(),
+        "hello"
+    );
+    assert!(
+        !root_sync.join("wallpapers").exists(),
+        "root sync must exclude mapped extra folder prefix"
+    );
+    assert_eq!(
+        std::fs::read_to_string(wallpapers.join("sunset.png")).unwrap(),
+        "sunset"
+    );
+}

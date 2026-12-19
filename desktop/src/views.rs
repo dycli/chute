@@ -395,7 +395,46 @@ fn drop_view(s: &Ui, t: &Theme) -> El {
 fn drive_view(s: &Ui, t: &Theme, is_crate: bool) -> El {
     let space_key = s.active_drive_space.clone();
     let sync_dir_str = s.sync_dir.display().to_string();
+    let chute_dir_str = s.chute_dir.display().to_string();
+    let crate_dir_str = s.crate_dir.display().to_string();
+    let open_target = if is_crate {
+        crate_dir_str.clone()
+    } else {
+        sync_dir_str.clone()
+    };
     let local_count = backend::count_local_sync_files(&s.sync_dir);
+
+    let mut banner_actions = row().gap(6.0);
+    if !is_crate {
+        banner_actions = banner_actions
+            .child(
+                Button::new("Change Root")
+                    .variant(ButtonVariant::Outline)
+                    .on_press(|u: &mut Ui| u.pick_chute_root())
+                    .build(&t.kit)
+                    .key("choose-chute-root"),
+            )
+            .child(
+                Button::new("+ Add Folder")
+                    .variant(ButtonVariant::Outline)
+                    .on_press(|u: &mut Ui| u.pick_add_sync_folder())
+                    .build(&t.kit)
+                    .key("add-sync-folder"),
+            );
+    }
+    banner_actions = banner_actions
+        .child(
+            Button::new("Open Folder")
+                .variant(ButtonVariant::Outline)
+                .on_press(move |_: &mut Ui| backend::open_external(&open_target))
+                .build(&t.kit),
+        )
+        .child(
+            Button::new("Upload File")
+                .variant(ButtonVariant::Contrast)
+                .on_press(|u: &mut Ui| u.pick_and_upload_drive())
+                .build(&t.kit),
+        );
 
     let top_banner = row()
         .w_full()
@@ -421,37 +460,15 @@ fn drive_view(s: &Ui, t: &Theme, is_crate: bool) -> El {
                 )
                 .child(
                     text(if is_crate {
-                        "Stored encrypted on Water · never auto-downloaded to disk".to_owned()
+                        format!("Stored encrypted on Water · downloads to {crate_dir_str}")
                     } else {
-                        format!("{sync_dir_str} · {local_count} top-level entries synced")
+                        format!("{sync_dir_str} · {local_count} entries · root {chute_dir_str}")
                     })
                     .font(CAPTION)
                     .color(t.soft),
                 ),
         )
-        .child(
-            row()
-                .gap(6.0)
-                .child(
-                    Button::new("Choose Folder")
-                        .variant(ButtonVariant::Outline)
-                        .on_press(|u: &mut Ui| u.pick_sync_folder())
-                        .build(&t.kit)
-                        .key("choose-sync-folder"),
-                )
-                .child(
-                    Button::new("Open Folder")
-                        .variant(ButtonVariant::Outline)
-                        .on_press(move |_: &mut Ui| backend::open_external(&sync_dir_str))
-                        .build(&t.kit),
-                )
-                .child(
-                    Button::new("Upload File")
-                        .variant(ButtonVariant::Contrast)
-                        .on_press(|u: &mut Ui| u.pick_and_upload_drive())
-                        .build(&t.kit),
-                ),
-        );
+        .child(banner_actions);
 
     let mut space_chips = row().w_full().gap(6.0).items_center();
     for (id, lbl) in [("sync", "My Sync"), ("vault", "My Crate")] {
@@ -652,13 +669,61 @@ fn drive_view(s: &Ui, t: &Theme, is_crate: bool) -> El {
         }
     }
 
-    col()
-        .w_full()
-        .gap(10.0)
-        .child(top_banner)
-        .child(space_chips)
-        .child(nav)
-        .child(list)
+    let mut view_col = col().w_full().gap(10.0).child(top_banner);
+    if !is_crate && !s.sync_folders.is_empty() {
+        let mut extra_card = col()
+            .w_full()
+            .px(12.0)
+            .py(8.0)
+            .radius(9.0)
+            .fill(t.surface)
+            .border(1.0, t.border)
+            .gap(6.0)
+            .child(
+                text(format!("Extra Synced Folders ({})", s.sync_folders.len()))
+                    .font(CAPTION)
+                    .color(t.soft),
+            );
+        for folder in &s.sync_folders {
+            let loc_str = folder.local.display().to_string();
+            let loc_open = loc_str.clone();
+            let loc_rm = folder.local.clone();
+            let target_lbl = format!("{}:/{}", folder.space, folder.remote);
+            extra_card = extra_card.child(
+                row()
+                    .w_full()
+                    .justify_between()
+                    .items_center()
+                    .gap(8.0)
+                    .child(
+                        text(format!("{loc_str}  →  {target_lbl}"))
+                            .font(BODY)
+                            .color(t.ink),
+                    )
+                    .child(
+                        row()
+                            .gap(6.0)
+                            .child(
+                                Button::new("Open")
+                                    .variant(ButtonVariant::Ghost)
+                                    .on_press(move |_: &mut Ui| backend::open_external(&loc_open))
+                                    .build(&t.kit),
+                            )
+                            .child(
+                                Button::new("Remove")
+                                    .variant(ButtonVariant::Ghost)
+                                    .on_press(move |u: &mut Ui| {
+                                        u.remove_sync_folder(loc_rm.clone())
+                                    })
+                                    .build(&t.kit),
+                            ),
+                    ),
+            );
+        }
+        view_col = view_col.child(extra_card);
+    }
+
+    view_col.child(space_chips).child(nav).child(list)
 }
 
 fn vault_view(s: &Ui, t: &Theme) -> El {

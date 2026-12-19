@@ -159,7 +159,11 @@ pub enum Update {
     ApprovalsLoaded(Vec<VaultApprovalRecord>),
     VaultUnlocked(Result<Box<UnlockedVault>, String>),
     VaultItemsRefreshed(Result<Vec<DecryptedVaultItem>, String>),
-    SyncDirUpdated(PathBuf),
+    ChuteRootUpdated(PathBuf),
+    SyncFoldersUpdated {
+        folders: Vec<chute::config::SyncFolderConfig>,
+        message: String,
+    },
     Toast(String),
     Error(String),
 }
@@ -168,8 +172,11 @@ pub struct Backend {
     pub rt: tokio::runtime::Runtime,
     pub client: ChuteClient,
     pub server_url: String,
-    pub sync_dir: PathBuf,
-    pub downloads_dir: PathBuf,
+    pub chute_dir: RwLock<PathBuf>,
+    pub sync_dir: RwLock<PathBuf>,
+    pub downloads_dir: RwLock<PathBuf>,
+    pub crate_dir: RwLock<PathBuf>,
+    pub initial_sync_folders: Vec<chute::config::SyncFolderConfig>,
     pub linked_session: Arc<RwLock<Option<LinkedVaultSession>>>,
     tx: mpsc::Sender<Update>,
     waker: RwLock<Option<rune::Waker>>,
@@ -186,30 +193,41 @@ impl Backend {
         let home = std::env::var_os("HOME")
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from("."));
-        let default_sync = home.join("chute");
-        let (url, token, device, sync_dir, downloads_dir) = match Config::load() {
-            Ok(cfg) => (
-                cfg.url,
-                cfg.token.unwrap_or_default(),
-                cfg.device,
-                cfg.sync_dir.unwrap_or(default_sync),
-                cfg.downloads_dir,
-            ),
-            Err(_) => {
-                let host = std::fs::read_to_string("/etc/hostname")
-                    .map(|s| s.trim().to_owned())
-                    .ok()
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or_else(|| "desktop".to_owned());
-                (
-                    std::env::var("CHUTE_URL").unwrap_or_else(|_| "https://chute.su.is".to_owned()),
-                    std::env::var("CHUTE_TOKEN").unwrap_or_default(),
-                    host,
-                    default_sync,
-                    home.join("Downloads"),
-                )
-            }
-        };
+        let default_root = home.join("chute");
+        let (url, token, device, chute_dir, sync_dir, downloads_dir, crate_dir, sync_folders) =
+            match Config::load() {
+                Ok(cfg) => {
+                    let sync_dir = cfg.sync_dir.unwrap_or_else(|| cfg.chute_dir.join("sync"));
+                    (
+                        cfg.url,
+                        cfg.token.unwrap_or_default(),
+                        cfg.device,
+                        cfg.chute_dir,
+                        sync_dir,
+                        cfg.downloads_dir,
+                        cfg.crate_dir,
+                        cfg.sync_folders,
+                    )
+                }
+                Err(_) => {
+                    let host = std::fs::read_to_string("/etc/hostname")
+                        .map(|s| s.trim().to_owned())
+                        .ok()
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or_else(|| "desktop".to_owned());
+                    (
+                        std::env::var("CHUTE_URL")
+                            .unwrap_or_else(|_| "https://chute.su.is".to_owned()),
+                        std::env::var("CHUTE_TOKEN").unwrap_or_default(),
+                        host,
+                        default_root.clone(),
+                        default_root.join("sync"),
+                        default_root.join("drop"),
+                        default_root.join("crate"),
+                        Vec::new(),
+                    )
+                }
+            };
 
         let client = ChuteClient::new(url.clone(), token, device).unwrap_or_else(|_| {
             ChuteClient::new(
@@ -227,11 +245,29 @@ impl Backend {
             rt,
             client,
             server_url: url,
-            sync_dir,
-            downloads_dir,
+            chute_dir: RwLock::new(chute_dir),
+            sync_dir: RwLock::new(sync_dir),
+            downloads_dir: RwLock::new(downloads_dir),
+            crate_dir: RwLock::new(crate_dir),
+            initial_sync_folders: sync_folders,
             linked_session,
             tx,
             waker: RwLock::new(None),
+        }
+    }
+
+    pub fn update_root_dirs(&self, root: &Path) {
+        if let Ok(mut g) = self.chute_dir.write() {
+            *g = root.to_path_buf();
+        }
+        if let Ok(mut g) = self.sync_dir.write() {
+            *g = root.join("sync");
+        }
+        if let Ok(mut g) = self.downloads_dir.write() {
+            *g = root.join("drop");
+        }
+        if let Ok(mut g) = self.crate_dir.write() {
+            *g = root.join("crate");
         }
     }
 
@@ -463,18 +499,28 @@ impl Backend {
 
     pub fn download_drive_file(&self, space_key: String, remote_path: String) {
         let client = self.client.clone();
-        let downloads = self.downloads_dir.clone();
+        let space = Space::parse(&space_key).unwrap_or(Space::Sync);
+        let target_dir = if space == Space::Vault {
+            self.crate_dir
+                .read()
+                .map(|g| g.clone())
+                .unwrap_or_else(|_| PathBuf::from("chute/crate"))
+        } else {
+            self.downloads_dir
+                .read()
+                .map(|g| g.clone())
+                .unwrap_or_else(|_| PathBuf::from("chute/drop"))
+        };
         let tx = self.tx.clone();
         let waker = self.waker.read().ok().and_then(|g| g.clone());
         self.rt.spawn(async move {
-            let space = Space::parse(&space_key).unwrap_or(Space::Sync);
             let leaf = remote_path
                 .rsplit('/')
                 .next()
                 .filter(|s| !s.is_empty())
                 .unwrap_or("chute-file");
-            let _ = std::fs::create_dir_all(&downloads);
-            let dest = downloads.join(leaf);
+            let _ = std::fs::create_dir_all(&target_dir);
+            let dest = target_dir.join(leaf);
             match client
                 .drive_download_to_file(space, &remote_path, &dest)
                 .await
@@ -968,48 +1014,7 @@ pub fn format_size(bytes: u64) -> String {
     }
 }
 
-pub fn save_sync_dir_config(dir: &Path) -> Result<()> {
-    let cfg_dir = std::env::var_os("XDG_CONFIG_HOME")
-        .filter(|s| !s.is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(|| {
-            std::env::var_os("HOME")
-                .map(PathBuf::from)
-                .unwrap_or_else(|| PathBuf::from("."))
-                .join(".config")
-        })
-        .join("chute");
-    std::fs::create_dir_all(&cfg_dir)?;
-    std::fs::create_dir_all(dir)?;
-    let cfg_path = cfg_dir.join("config.toml");
-
-    let existing = std::fs::read_to_string(&cfg_path).unwrap_or_default();
-    let escaped = dir
-        .to_string_lossy()
-        .replace('\\', "\\\\")
-        .replace('"', "\\\"");
-    let new_line = format!("sync_dir = \"{escaped}\"");
-    let mut found = false;
-    let mut out_lines: Vec<String> = existing
-        .lines()
-        .map(|line| {
-            if line.trim_start().starts_with("sync_dir") && line.contains('=') {
-                found = true;
-                new_line.clone()
-            } else {
-                line.to_owned()
-            }
-        })
-        .collect();
-    if !found {
-        out_lines.push(new_line);
-    }
-    let mut content = out_lines.join("\n");
-    if !content.ends_with('\n') {
-        content.push('\n');
-    }
-    std::fs::write(&cfg_path, content)?;
-
+fn restart_chute_watch_service() {
     #[cfg(target_os = "linux")]
     {
         let _ = Command::new("systemctl")
@@ -1019,7 +1024,30 @@ pub fn save_sync_dir_config(dir: &Path) -> Result<()> {
             .stderr(Stdio::null())
             .spawn();
     }
+}
+
+pub fn save_chute_root_config(dir: &Path) -> Result<()> {
+    chute::config::save_chute_dir(dir)?;
+    restart_chute_watch_service();
     Ok(())
+}
+
+pub fn add_extra_sync_folder(
+    dir: &Path,
+) -> Result<(
+    chute::config::SyncFolderConfig,
+    Vec<chute::config::SyncFolderConfig>,
+)> {
+    let added = chute::config::add_sync_folder(dir, None, None)?;
+    restart_chute_watch_service();
+    let folders = Config::load().map(|c| c.sync_folders).unwrap_or_default();
+    Ok((added, folders))
+}
+
+pub fn remove_extra_sync_folder(dir: &Path) -> Result<Vec<chute::config::SyncFolderConfig>> {
+    chute::config::remove_sync_folder(dir)?;
+    restart_chute_watch_service();
+    Ok(Config::load().map(|c| c.sync_folders).unwrap_or_default())
 }
 
 pub fn count_local_sync_files(dir: &Path) -> usize {

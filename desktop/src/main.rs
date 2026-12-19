@@ -35,7 +35,10 @@ pub struct Ui {
     pub drop_items: Vec<ItemMeta>,
 
     pub active_drive_space: String,
+    pub chute_dir: std::path::PathBuf,
     pub sync_dir: std::path::PathBuf,
+    pub crate_dir: std::path::PathBuf,
+    pub sync_folders: Vec<chute::config::SyncFolderConfig>,
     pub drive_prefix: String,
     pub drive_search: TextEdit,
     pub drive_nodes: Vec<DriveNode>,
@@ -60,7 +63,22 @@ impl Ui {
         let opaque = std::env::args().any(|a| a == "--opaque");
         let (tx, rx) = mpsc::channel();
         let backend = Arc::new(Backend::new(tx));
-        let sync_dir = backend.sync_dir.clone();
+        let chute_dir = backend
+            .chute_dir
+            .read()
+            .map(|g| g.clone())
+            .unwrap_or_else(|_| std::path::PathBuf::from("chute"));
+        let sync_dir = backend
+            .sync_dir
+            .read()
+            .map(|g| g.clone())
+            .unwrap_or_else(|_| chute_dir.join("sync"));
+        let crate_dir = backend
+            .crate_dir
+            .read()
+            .map(|g| g.clone())
+            .unwrap_or_else(|_| chute_dir.join("crate"));
+        let sync_folders = backend.initial_sync_folders.clone();
         Self {
             tab: if quick { Tab::Vault } else { Tab::Drop },
             quick_mode: quick,
@@ -71,7 +89,10 @@ impl Ui {
             drop_search: TextEdit::new(""),
             drop_items: Vec::new(),
             active_drive_space: "sync".into(),
+            chute_dir,
             sync_dir,
+            crate_dir,
+            sync_folders,
             drive_prefix: String::new(),
             drive_search: TextEdit::new(""),
             drive_nodes: Vec::new(),
@@ -209,17 +230,56 @@ impl Ui {
         );
     }
 
-    pub fn pick_sync_folder(&self) {
+    pub fn pick_chute_root(&self) {
         let backend = self.backend.clone();
         self.backend.rt.spawn(async move {
             if let Ok(Some(path)) = rune::FileDialogs::native()
                 .open_folder(rune::FileDialogOptions::default())
                 .await
             {
-                match backend::save_sync_dir_config(&path) {
-                    Ok(()) => backend.send(Update::SyncDirUpdated(path)),
-                    Err(e) => backend.send(Update::Error(format!("Could not save folder: {e}"))),
+                match backend::save_chute_root_config(&path) {
+                    Ok(()) => {
+                        backend.update_root_dirs(&path);
+                        backend.send(Update::ChuteRootUpdated(path));
+                    }
+                    Err(e) => backend.send(Update::Error(format!("Could not save root: {e}"))),
                 }
+            }
+        });
+    }
+
+    pub fn pick_add_sync_folder(&self) {
+        let backend = self.backend.clone();
+        self.backend.rt.spawn(async move {
+            if let Ok(Some(path)) = rune::FileDialogs::native()
+                .open_folder(rune::FileDialogOptions::default())
+                .await
+            {
+                match backend::add_extra_sync_folder(&path) {
+                    Ok((added, folders)) => backend.send(Update::SyncFoldersUpdated {
+                        folders,
+                        message: format!(
+                            "Syncing {} -> {}:/{}",
+                            added.local.display(),
+                            added.space,
+                            added.remote
+                        ),
+                    }),
+                    Err(e) => backend.send(Update::Error(format!("Could not add folder: {e}"))),
+                }
+            }
+        });
+    }
+
+    pub fn remove_sync_folder(&self, path: std::path::PathBuf) {
+        let backend = self.backend.clone();
+        self.backend.rt.spawn(async move {
+            match backend::remove_extra_sync_folder(&path) {
+                Ok(folders) => backend.send(Update::SyncFoldersUpdated {
+                    folders,
+                    message: format!("Stopped syncing {}", path.display()),
+                }),
+                Err(e) => backend.send(Update::Error(format!("Could not remove folder: {e}"))),
             }
         });
     }
@@ -324,10 +384,16 @@ fn poll(ui: &mut Ui, clock: f64, tx: &mut Tx) -> bool {
                 }
             }
             Update::VaultItemsRefreshed(Err(e)) => ui.set_error(format!("Vault sync: {e}")),
-            Update::SyncDirUpdated(dir) => {
-                let label = dir.display().to_string();
-                ui.sync_dir = dir;
-                ui.set_toast(format!("Sync folder set to {label}"));
+            Update::ChuteRootUpdated(root) => {
+                let label = root.display().to_string();
+                ui.sync_dir = root.join("sync");
+                ui.crate_dir = root.join("crate");
+                ui.chute_dir = root;
+                ui.set_toast(format!("Chute root set to {label} (sync/drop/crate)"));
+            }
+            Update::SyncFoldersUpdated { folders, message } => {
+                ui.sync_folders = folders;
+                ui.set_toast(message);
             }
             Update::Toast(m) => ui.set_toast(m),
             Update::Error(e) => ui.set_error(e),

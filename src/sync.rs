@@ -1,5 +1,5 @@
 //! Battery-friendly, event-driven, self-correcting 3-way hub-and-spoke sync daemon
-//! for Chute's `sync` basket (`~/chute`).
+//! for Chute's `sync` basket (`~/chute/sync`) plus any user-configured extra folders.
 //!
 //! Design invariants:
 //! - Zero tight polling: kernel `notify` (inotify/FSEvents) wakes on local edits; SSE wakes on remote edits.
@@ -53,6 +53,93 @@ pub struct SyncStats {
     pub deleted_local: usize,
     pub deleted_remote: usize,
     pub conflicts: usize,
+}
+
+#[derive(Debug, Clone)]
+pub struct SyncTarget {
+    pub local_dir: PathBuf,
+    pub space: Space,
+    /// Remote prefix inside `space` (`""` for root, or e.g. `"wallpapers"`).
+    pub remote_prefix: String,
+    /// Remote prefixes inside the same `space` owned by sibling targets (excluded here to avoid local duplicates).
+    pub exclude_prefixes: Vec<String>,
+}
+
+impl SyncTarget {
+    pub fn state_db_path(&self, data_dir: &Path) -> PathBuf {
+        if self.space == Space::Sync && self.remote_prefix.is_empty() {
+            return data_dir.join("sync-state.db");
+        }
+        let mut hasher = Sha256::new();
+        hasher.update(self.space.as_str().as_bytes());
+        hasher.update(b":");
+        hasher.update(self.remote_prefix.as_bytes());
+        hasher.update(b":");
+        hasher.update(self.local_dir.to_string_lossy().as_bytes());
+        let hex_hash = hex::encode(hasher.finalize());
+        data_dir.join(format!("sync-state-{}.db", &hex_hash[..12]))
+    }
+}
+
+/// Builds the full list of sync targets from `Config`: the default `sync_dir` (if configured,
+/// excluding prefixes owned by extra `sync_folders` in `sync`) plus every configured extra folder.
+pub fn build_sync_targets(config: &Config) -> Vec<SyncTarget> {
+    let mut extras: Vec<SyncTarget> = Vec::new();
+    let mut sync_excludes: Vec<String> = Vec::new();
+    for f in &config.sync_folders {
+        let space = Space::parse(&f.space).unwrap_or(Space::Sync);
+        let prefix = crate::config::normalize_remote_prefix(&f.remote);
+        if space == Space::Sync && !prefix.is_empty() {
+            sync_excludes.push(prefix.clone());
+        }
+        extras.push(SyncTarget {
+            local_dir: f.local.clone(),
+            space,
+            remote_prefix: prefix,
+            exclude_prefixes: Vec::new(),
+        });
+    }
+
+    let mut targets = Vec::new();
+    if let Some(root) = &config.sync_dir {
+        targets.push(SyncTarget {
+            local_dir: root.clone(),
+            space: Space::Sync,
+            remote_prefix: String::new(),
+            exclude_prefixes: sync_excludes,
+        });
+    }
+    targets.extend(extras);
+    targets
+}
+
+fn to_remote_path(prefix: &str, local_rel: &str) -> String {
+    if prefix.is_empty() {
+        local_rel.to_owned()
+    } else {
+        format!("{prefix}/{local_rel}")
+    }
+}
+
+fn from_remote_path(prefix: &str, remote_path: &str) -> Option<String> {
+    if prefix.is_empty() {
+        return Some(remote_path.to_owned());
+    }
+    remote_path
+        .strip_prefix(prefix)
+        .and_then(|rest| rest.strip_prefix('/'))
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+}
+
+fn is_excluded_remote(remote_path: &str, exclude_prefixes: &[String]) -> bool {
+    exclude_prefixes.iter().any(|p| {
+        !p.is_empty()
+            && (remote_path == p
+                || remote_path
+                    .strip_prefix(p.as_str())
+                    .is_some_and(|rest| rest.starts_with('/')))
+    })
 }
 
 pub struct SyncStateDb {
@@ -184,20 +271,53 @@ pub async fn reconcile_once(
     sync_dir: &Path,
     state_db: &SyncStateDb,
 ) -> Result<SyncStats> {
+    let target = SyncTarget {
+        local_dir: sync_dir.to_path_buf(),
+        space: Space::Sync,
+        remote_prefix: String::new(),
+        exclude_prefixes: Vec::new(),
+    };
+    reconcile_target(client, &target, state_db).await
+}
+
+/// Executes a complete, self-correcting 3-way reconciliation pass for a single [`SyncTarget`].
+pub async fn reconcile_target(
+    client: &ChuteClient,
+    target: &SyncTarget,
+    state_db: &SyncStateDb,
+) -> Result<SyncStats> {
+    let sync_dir = &target.local_dir;
+    let space = &target.space;
+    let prefix = &target.remote_prefix;
     tokio::fs::create_dir_all(sync_dir).await?;
     let mut stats = SyncStats::default();
 
-    // 1. Fetch remote changes since our last cursor.
+    // 1. Fetch remote changes since our last cursor, scoped to this target's prefix & exclusions.
     let since_rev = state_db.last_rev()?;
-    let feed = client.drive_changes(Space::Sync, since_rev).await?;
+    let feed = client.drive_changes(space.clone(), since_rev).await?;
     let mut remote_changes: HashMap<String, DriveNode> = HashMap::new();
     for node in feed.changes {
-        remote_changes.insert(node.path.clone(), node);
+        if is_excluded_remote(&node.path, &target.exclude_prefixes) {
+            continue;
+        }
+        if let Some(local_rel) = from_remote_path(prefix, &node.path) {
+            remote_changes.insert(local_rel, node);
+        }
     }
 
     // 2. Scan local directory tree (fast stat only; never hashes unchanged files).
-    let local_entries = scan_local_tree(sync_dir)?;
-    let baseline = state_db.load_baseline()?;
+    let mut local_entries = scan_local_tree(sync_dir)?;
+    if !target.exclude_prefixes.is_empty() {
+        local_entries.retain(|rel, _| {
+            !is_excluded_remote(&to_remote_path(prefix, rel), &target.exclude_prefixes)
+        });
+    }
+    let mut baseline = state_db.load_baseline()?;
+    if !target.exclude_prefixes.is_empty() {
+        baseline.retain(|rel, _| {
+            !is_excluded_remote(&to_remote_path(prefix, rel), &target.exclude_prefixes)
+        });
+    }
 
     let mut all_paths: HashSet<String> = HashSet::new();
     all_paths.extend(baseline.keys().cloned());
@@ -212,10 +332,11 @@ pub async fn reconcile_once(
         b_is_dir.cmp(&a_is_dir).then_with(|| a.cmp(b))
     });
 
-    for path in sorted_paths {
-        let base = baseline.get(&path);
-        let local = local_entries.get(&path);
-        let remote = remote_changes.get(&path);
+    for local_rel in sorted_paths {
+        let remote_path = to_remote_path(prefix, &local_rel);
+        let base = baseline.get(&local_rel);
+        let local = local_entries.get(&local_rel);
+        let remote = remote_changes.get(&local_rel);
 
         // Determine if local file actually changed compared to baseline (fast mtime+size check first).
         let local_changed = match (base, local) {
@@ -251,9 +372,9 @@ pub async fn reconcile_once(
                     remove_local_entry(&l.abs_path, &l.kind).await;
                     stats.deleted_local += 1;
                 }
-                state_db.remove_baseline(&path)?;
+                state_db.remove_baseline(&local_rel)?;
             } else {
-                pull_node(client, sync_dir, state_db, r).await?;
+                pull_node(client, space.clone(), sync_dir, &local_rel, state_db, r).await?;
                 stats.pulled += 1;
             }
             continue;
@@ -264,8 +385,10 @@ pub async fn reconcile_once(
             match local {
                 None => {
                     // Deleted locally -> soft-delete tombstone on Water (30-day Trash).
-                    client.drive_delete(Space::Sync, &path, false).await?;
-                    state_db.remove_baseline(&path)?;
+                    client
+                        .drive_delete(space.clone(), &remote_path, false)
+                        .await?;
+                    state_db.remove_baseline(&local_rel)?;
                     stats.deleted_remote += 1;
                 }
                 Some(l) => {
@@ -273,9 +396,9 @@ pub async fn reconcile_once(
                         if base.is_none()
                             && let DriveCommitResult::Committed(node) = client
                                 .drive_commit(
-                                    Space::Sync,
+                                    space.clone(),
                                     CommitInput {
-                                        path: path.clone(),
+                                        path: remote_path.clone(),
                                         kind: "dir".to_owned(),
                                         mime: None,
                                         size: 0,
@@ -288,7 +411,7 @@ pub async fn reconcile_once(
                                 .await?
                         {
                             state_db.upsert_baseline(&BaselineRow {
-                                path: node.path,
+                                path: local_rel.clone(),
                                 kind: "dir".to_owned(),
                                 rev: node.rev,
                                 sha256: String::new(),
@@ -318,12 +441,17 @@ pub async fn reconcile_once(
                     }
 
                     match client
-                        .drive_put_file(Space::Sync, &l.abs_path, &path, base.map(|b| b.rev))
+                        .drive_put_file(
+                            space.clone(),
+                            &l.abs_path,
+                            &remote_path,
+                            base.map(|b| b.rev),
+                        )
                         .await?
                     {
                         DriveCommitResult::Committed(node) => {
                             state_db.upsert_baseline(&BaselineRow {
-                                path: node.path,
+                                path: local_rel.clone(),
                                 kind: "file".to_owned(),
                                 rev: node.rev,
                                 sha256: node.sha256,
@@ -333,7 +461,17 @@ pub async fn reconcile_once(
                             stats.pushed += 1;
                         }
                         DriveCommitResult::Conflict(server_node) => {
-                            resolve_conflict(client, sync_dir, state_db, l, &server_node).await?;
+                            resolve_conflict(
+                                client,
+                                space.clone(),
+                                sync_dir,
+                                prefix,
+                                &local_rel,
+                                state_db,
+                                l,
+                                &server_node,
+                            )
+                            .await?;
                             stats.conflicts += 1;
                         }
                     }
@@ -347,22 +485,22 @@ pub async fn reconcile_once(
         match (local, r.deleted_at.is_some()) {
             // Both deleted -> clean baseline.
             (None, true) => {
-                state_db.remove_baseline(&path)?;
+                state_db.remove_baseline(&local_rel)?;
             }
             // Deleted locally, edited remotely -> keep remote edit (never lose edits to a delete!).
             (None, false) => {
-                pull_node(client, sync_dir, state_db, r).await?;
+                pull_node(client, space.clone(), sync_dir, &local_rel, state_db, r).await?;
                 stats.pulled += 1;
             }
             // Edited locally, deleted remotely -> keep local edit and re-push!
             (Some(l), true) => {
                 if l.kind == "file"
                     && let DriveCommitResult::Committed(node) = client
-                        .drive_put_file(Space::Sync, &l.abs_path, &path, None)
+                        .drive_put_file(space.clone(), &l.abs_path, &remote_path, None)
                         .await?
                 {
                     state_db.upsert_baseline(&BaselineRow {
-                        path: node.path,
+                        path: local_rel.clone(),
                         kind: "file".to_owned(),
                         rev: node.rev,
                         sha256: node.sha256,
@@ -376,7 +514,7 @@ pub async fn reconcile_once(
             (Some(l), false) => {
                 if l.kind == "dir" && r.kind == "dir" {
                     state_db.upsert_baseline(&BaselineRow {
-                        path: r.path.clone(),
+                        path: local_rel.clone(),
                         kind: "dir".to_owned(),
                         rev: r.rev,
                         sha256: String::new(),
@@ -389,7 +527,7 @@ pub async fn reconcile_once(
                     let local_sha = hash_file_sha256(&l.abs_path).await?;
                     if local_sha == r.sha256 && l.size == r.size {
                         state_db.upsert_baseline(&BaselineRow {
-                            path: r.path.clone(),
+                            path: local_rel.clone(),
                             kind: "file".to_owned(),
                             rev: r.rev,
                             sha256: r.sha256.clone(),
@@ -397,7 +535,17 @@ pub async fn reconcile_once(
                             mtime_ns: l.mtime_ns,
                         })?;
                     } else {
-                        resolve_conflict(client, sync_dir, state_db, l, r).await?;
+                        resolve_conflict(
+                            client,
+                            space.clone(),
+                            sync_dir,
+                            prefix,
+                            &local_rel,
+                            state_db,
+                            l,
+                            r,
+                        )
+                        .await?;
                         stats.conflicts += 1;
                     }
                 }
@@ -411,16 +559,18 @@ pub async fn reconcile_once(
 
 async fn pull_node(
     client: &ChuteClient,
+    space: Space,
     sync_dir: &Path,
+    local_rel: &str,
     state_db: &SyncStateDb,
     node: &DriveNode,
 ) -> Result<()> {
-    let dest = sync_dir.join(&node.path);
+    let dest = sync_dir.join(local_rel);
     if node.kind == "dir" {
         tokio::fs::create_dir_all(&dest).await?;
         let mtime_ns = file_mtime_ns(&dest).unwrap_or(0);
         state_db.upsert_baseline(&BaselineRow {
-            path: node.path.clone(),
+            path: local_rel.to_owned(),
             kind: "dir".to_owned(),
             rev: node.rev,
             sha256: String::new(),
@@ -430,11 +580,11 @@ async fn pull_node(
         return Ok(());
     }
     client
-        .drive_download_to_file(Space::Sync, &node.path, &dest)
+        .drive_download_to_file(space, &node.path, &dest)
         .await?;
     let mtime_ns = file_mtime_ns(&dest).unwrap_or(0);
     state_db.upsert_baseline(&BaselineRow {
-        path: node.path.clone(),
+        path: local_rel.to_owned(),
         kind: "file".to_owned(),
         rev: node.rev,
         sha256: node.sha256.clone(),
@@ -447,14 +597,19 @@ async fn pull_node(
 /// Zero-data-loss conflict resolution: preserves the local divergent copy under a
 /// deterministic conflict filename (`name (device conflict YYYY-MM-DD).ext`), pushes it
 /// so other devices see it too, and pulls the canonical server revision to the original path.
+#[allow(clippy::too_many_arguments)]
 async fn resolve_conflict(
     client: &ChuteClient,
+    space: Space,
     sync_dir: &Path,
+    prefix: &str,
+    local_rel: &str,
     state_db: &SyncStateDb,
     local: &LocalEntry,
     server_node: &DriveNode,
 ) -> Result<()> {
-    let conflict_rel = conflict_path(&server_node.path, client.device());
+    let conflict_rel = conflict_path(local_rel, client.device());
+    let conflict_remote = to_remote_path(prefix, &conflict_rel);
     let conflict_abs = sync_dir.join(&conflict_rel);
     if let Some(parent) = conflict_abs.parent() {
         tokio::fs::create_dir_all(parent).await?;
@@ -466,16 +621,24 @@ async fn resolve_conflict(
     );
 
     // Pull canonical server version into original path.
-    pull_node(client, sync_dir, state_db, server_node).await?;
+    pull_node(
+        client,
+        space.clone(),
+        sync_dir,
+        local_rel,
+        state_db,
+        server_node,
+    )
+    .await?;
 
     // Push preserved local conflict copy so it's safely backed up on Water too.
     if let DriveCommitResult::Committed(cnode) = client
-        .drive_put_file(Space::Sync, &conflict_abs, &conflict_rel, None)
+        .drive_put_file(space, &conflict_abs, &conflict_remote, None)
         .await?
     {
         let mtime_ns = file_mtime_ns(&conflict_abs).unwrap_or(0);
         state_db.upsert_baseline(&BaselineRow {
-            path: cnode.path,
+            path: conflict_rel,
             kind: "file".to_owned(),
             rev: cnode.rev,
             sha256: cnode.sha256,
@@ -643,18 +806,57 @@ pub async fn run_sync_daemon_until<F>(config: &Config, sync_dir: PathBuf, shutdo
 where
     F: std::future::Future<Output = ()>,
 {
+    let target = SyncTarget {
+        local_dir: sync_dir,
+        space: Space::Sync,
+        remote_prefix: String::new(),
+        exclude_prefixes: Vec::new(),
+    };
+    run_multi_sync_daemon_until(config, vec![target], shutdown).await
+}
+
+/// Runs the event-driven 3-way sync daemon across all configured [`SyncTarget`]s using one
+/// shared SSE stream and one kernel filesystem watcher.
+pub async fn run_multi_sync_daemon(config: &Config, targets: Vec<SyncTarget>) -> Result<()> {
+    run_multi_sync_daemon_until(config, targets, async {
+        let _ = tokio::signal::ctrl_c().await;
+    })
+    .await
+}
+
+pub async fn run_multi_sync_daemon_until<F>(
+    config: &Config,
+    targets: Vec<SyncTarget>,
+    shutdown: F,
+) -> Result<()>
+where
+    F: std::future::Future<Output = ()>,
+{
+    if targets.is_empty() {
+        return Ok(());
+    }
     let token = config.require_token()?.to_owned();
     let client = ChuteClient::new(config.url.clone(), token, config.device.clone())?;
-    let state_path = config.data_dir.join("sync-state.db");
-    let state_db = std::sync::Arc::new(SyncStateDb::open(&state_path)?);
-    tokio::fs::create_dir_all(&sync_dir).await?;
 
-    info!(
-        "chute sync active: {} <-> {} (device={})",
-        sync_dir.display(),
-        config.url,
-        config.device
-    );
+    let mut target_dbs: Vec<(SyncTarget, std::sync::Arc<SyncStateDb>)> = Vec::new();
+    for t in targets {
+        tokio::fs::create_dir_all(&t.local_dir).await?;
+        let state_path = t.state_db_path(&config.data_dir);
+        let db = std::sync::Arc::new(SyncStateDb::open(&state_path)?);
+        let remote_label = if t.remote_prefix.is_empty() {
+            format!("{}:/", t.space.as_str())
+        } else {
+            format!("{}:/{}", t.space.as_str(), t.remote_prefix)
+        };
+        info!(
+            "chute sync active: {} <-> {} ({}, device={})",
+            t.local_dir.display(),
+            config.url,
+            remote_label,
+            config.device
+        );
+        target_dbs.push((t, db));
+    }
 
     let trigger = std::sync::Arc::new(Notify::new());
 
@@ -674,9 +876,11 @@ where
             }
         })
         .context("initializing filesystem watcher")?;
-    watcher
-        .watch(&sync_dir, RecursiveMode::Recursive)
-        .with_context(|| format!("watching sync dir {}", sync_dir.display()))?;
+    for (t, _) in &target_dbs {
+        watcher
+            .watch(&t.local_dir, RecursiveMode::Recursive)
+            .with_context(|| format!("watching sync dir {}", t.local_dir.display()))?;
+    }
 
     // 2. Remote SSE subscriber (wakes immediately on remote `drive` events or reconnect after outage)
     let sse_client = client.clone();
@@ -737,16 +941,26 @@ where
                 break;
             }
         }
-        match reconcile_once(&client, &sync_dir, &state_db).await {
-            Ok(s) if s != SyncStats::default() => {
-                info!(
-                    "sync pass complete: pushed={} pulled={} del_local={} del_remote={} conflicts={}",
-                    s.pushed, s.pulled, s.deleted_local, s.deleted_remote, s.conflicts
-                );
-            }
-            Ok(_) => {}
-            Err(e) => {
-                debug!("sync pass deferred (server offline or transient error): {e:#}");
+        for (target, state_db) in &target_dbs {
+            match reconcile_target(&client, target, state_db).await {
+                Ok(s) if s != SyncStats::default() => {
+                    info!(
+                        "sync pass complete ({}): pushed={} pulled={} del_local={} del_remote={} conflicts={}",
+                        target.local_dir.display(),
+                        s.pushed,
+                        s.pulled,
+                        s.deleted_local,
+                        s.deleted_remote,
+                        s.conflicts
+                    );
+                }
+                Ok(_) => {}
+                Err(e) => {
+                    debug!(
+                        "sync pass deferred for {} (server offline or transient error): {e:#}",
+                        target.local_dir.display()
+                    );
+                }
             }
         }
     }

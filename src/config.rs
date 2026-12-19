@@ -1,5 +1,5 @@
 use anyhow::{Context, Result, bail};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
@@ -9,13 +9,28 @@ pub const DEFAULT_MAX_BYTES: u64 = 268_435_456; // 256 MiB (single-shot stream i
 pub const DEFAULT_TTL_SECS: i64 = 2_592_000; // 30 days
 pub const DEFAULT_BLOB_TTL_SECS: i64 = 1_209_600; // 14 days
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SyncFolderConfig {
+    pub local: PathBuf,
+    pub remote: String,
+    #[serde(default = "default_sync_space")]
+    pub space: String,
+}
+
+fn default_sync_space() -> String {
+    "sync".to_owned()
+}
+
 #[derive(Debug, Clone)]
 pub struct Config {
     pub url: String,
     pub token: Option<String>,
     pub device: String,
+    pub chute_dir: PathBuf,
     pub downloads_dir: PathBuf,
+    pub crate_dir: PathBuf,
     pub sync_dir: Option<PathBuf>,
+    pub sync_folders: Vec<SyncFolderConfig>,
     pub data_dir: PathBuf,
     pub listen: String,
     pub public_listen: Option<String>,
@@ -30,13 +45,24 @@ pub struct Config {
 }
 
 #[derive(Debug, Default, Deserialize)]
+struct FileSyncFolder {
+    local: String,
+    remote: Option<String>,
+    space: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
 struct FileConfig {
     url: Option<String>,
     token: Option<String>,
     token_file: Option<String>,
     device: Option<String>,
+    chute_dir: Option<String>,
     downloads_dir: Option<String>,
+    crate_dir: Option<String>,
     sync_dir: Option<String>,
+    #[serde(default)]
+    sync_folders: Vec<FileSyncFolder>,
     data_dir: Option<String>,
     listen: Option<String>,
     public_listen: Option<String>,
@@ -82,19 +108,63 @@ impl Config {
             .or_else(|| non_empty(file_cfg.device.as_ref()))
             .unwrap_or_else(|| default_hostname(env));
 
-        let downloads_dir = non_empty(env.get("CHUTE_DOWNLOADS_DIR"))
-            .or_else(|| non_empty(file_cfg.downloads_dir.as_ref()))
+        let chute_dir = non_empty(env.get("CHUTE_DIR"))
+            .or_else(|| non_empty(file_cfg.chute_dir.as_ref()))
+            .or_else(|| non_empty(env.get("CHUTE_DEFAULT_DIR")))
             .map(|p| expand_tilde(&p, home.as_deref()))
             .unwrap_or_else(|| {
                 home.as_ref()
-                    .map(|h| h.join("Downloads"))
-                    .unwrap_or_else(|| PathBuf::from("Downloads"))
+                    .map(|h| h.join("chute"))
+                    .unwrap_or_else(|| PathBuf::from("chute"))
             });
+
+        let downloads_dir = non_empty(env.get("CHUTE_DOWNLOADS_DIR"))
+            .or_else(|| non_empty(file_cfg.downloads_dir.as_ref()))
+            .map(|p| expand_tilde(&p, home.as_deref()))
+            .unwrap_or_else(|| chute_dir.join("drop"));
+
+        let crate_dir = non_empty(env.get("CHUTE_CRATE_DIR"))
+            .or_else(|| non_empty(file_cfg.crate_dir.as_ref()))
+            .map(|p| expand_tilde(&p, home.as_deref()))
+            .unwrap_or_else(|| chute_dir.join("crate"));
 
         let sync_dir = non_empty(env.get("CHUTE_SYNC_DIR"))
             .or_else(|| non_empty(file_cfg.sync_dir.as_ref()))
             .or_else(|| non_empty(env.get("CHUTE_DEFAULT_SYNC_DIR")))
-            .map(|p| expand_tilde(&p, home.as_deref()));
+            .map(|p| expand_tilde(&p, home.as_deref()))
+            .or_else(|| {
+                let root_configured = non_empty(env.get("CHUTE_DIR")).is_some()
+                    || non_empty(file_cfg.chute_dir.as_ref()).is_some()
+                    || non_empty(env.get("CHUTE_DEFAULT_DIR")).is_some();
+                root_configured.then(|| chute_dir.join("sync"))
+            });
+
+        let mut sync_folders = Vec::new();
+        for entry in file_cfg.sync_folders {
+            let trimmed_local = entry.local.trim();
+            if trimmed_local.is_empty() {
+                continue;
+            }
+            let local = expand_tilde(trimmed_local, home.as_deref());
+            let space = entry
+                .space
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("sync")
+                .to_owned();
+            let remote = entry
+                .remote
+                .as_deref()
+                .map(normalize_remote_prefix)
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| default_remote_prefix_for_dir(&local, &sync_folders));
+            sync_folders.push(SyncFolderConfig {
+                local,
+                remote,
+                space,
+            });
+        }
 
         let data_dir = non_empty(env.get("CHUTE_DATA_DIR"))
             .or_else(|| non_empty(file_cfg.data_dir.as_ref()))
@@ -148,8 +218,11 @@ impl Config {
             url,
             token,
             device,
+            chute_dir,
             downloads_dir,
+            crate_dir,
             sync_dir,
+            sync_folders,
             data_dir,
             listen,
             public_listen,
@@ -287,6 +360,210 @@ fn parse_env_i64(env: &HashMap<String, String>, key: &str) -> Result<Option<i64>
     }
 }
 
+pub fn user_config_path() -> PathBuf {
+    let env: HashMap<String, String> = std::env::vars().collect();
+    default_config_path(&env).unwrap_or_else(|| PathBuf::from(".config/chute/config.toml"))
+}
+
+pub fn normalize_remote_prefix(raw: &str) -> String {
+    raw.split('/')
+        .map(str::trim)
+        .filter(|seg| !seg.is_empty() && *seg != "." && *seg != "..")
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+pub fn default_remote_prefix_for_dir(dir: &Path, existing: &[SyncFolderConfig]) -> String {
+    let raw_name = dir
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("folder")
+        .trim()
+        .to_ascii_lowercase();
+    let mut base: String = raw_name
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.' {
+                c
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    base = base.trim_matches(|c| c == '-' || c == '.').to_owned();
+    if base.is_empty() {
+        base = "folder".to_owned();
+    }
+    if !existing.iter().any(|f| f.remote == base) {
+        return base;
+    }
+    let mut n = 2usize;
+    loop {
+        let candidate = format!("{base}-{n}");
+        if !existing.iter().any(|f| f.remote == candidate) {
+            return candidate;
+        }
+        n += 1;
+    }
+}
+
+fn read_toml_table(path: &Path) -> Result<toml::Table> {
+    if !path.is_file() {
+        return Ok(toml::Table::new());
+    }
+    let raw = std::fs::read_to_string(path)
+        .with_context(|| format!("reading config file {}", path.display()))?;
+    if raw.trim().is_empty() {
+        return Ok(toml::Table::new());
+    }
+    toml::from_str::<toml::Table>(&raw)
+        .with_context(|| format!("parsing config file {}", path.display()))
+}
+
+fn write_toml_table(path: &Path, table: &toml::Table) -> Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let mut content = toml::to_string_pretty(table).context("serializing config.toml")?;
+    if !content.ends_with('\n') {
+        content.push('\n');
+    }
+    std::fs::write(path, content).with_context(|| format!("writing config file {}", path.display()))
+}
+
+/// Persists `chute_dir` to `config.toml`, clearing any legacy `sync_dir` / `downloads_dir` /
+/// `crate_dir` overrides so `<chute_dir>/{sync,drop,crate}` move together cleanly.
+pub fn save_chute_dir(dir: &Path) -> Result<()> {
+    save_chute_dir_to(&user_config_path(), dir)
+}
+
+pub fn save_chute_dir_to(cfg_path: &Path, dir: &Path) -> Result<()> {
+    std::fs::create_dir_all(dir)?;
+    std::fs::create_dir_all(dir.join("sync"))?;
+    let mut table = read_toml_table(cfg_path)?;
+    table.insert(
+        "chute_dir".to_owned(),
+        toml::Value::String(dir.to_string_lossy().into_owned()),
+    );
+    table.remove("sync_dir");
+    write_toml_table(cfg_path, &table)
+}
+
+pub fn add_sync_folder(
+    local: &Path,
+    remote: Option<&str>,
+    space: Option<&str>,
+) -> Result<SyncFolderConfig> {
+    add_sync_folder_to(&user_config_path(), local, remote, space)
+}
+
+pub fn add_sync_folder_to(
+    cfg_path: &Path,
+    local: &Path,
+    remote: Option<&str>,
+    space: Option<&str>,
+) -> Result<SyncFolderConfig> {
+    std::fs::create_dir_all(local)?;
+    let mut table = read_toml_table(cfg_path)?;
+    let mut existing_items: Vec<SyncFolderConfig> = table
+        .get("sync_folders")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| {
+                    let t = v.as_table()?;
+                    let loc = PathBuf::from(t.get("local")?.as_str()?);
+                    let rem = t
+                        .get("remote")
+                        .and_then(|r| r.as_str())
+                        .map(normalize_remote_prefix)
+                        .unwrap_or_default();
+                    let sp = t
+                        .get("space")
+                        .and_then(|s| s.as_str())
+                        .unwrap_or("sync")
+                        .to_owned();
+                    Some(SyncFolderConfig {
+                        local: loc,
+                        remote: rem,
+                        space: sp,
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
+    if let Some(dup) = existing_items.iter().find(|f| f.local == local) {
+        return Ok(dup.clone());
+    }
+
+    let resolved_space = space
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("sync")
+        .to_owned();
+    let resolved_remote = remote
+        .map(normalize_remote_prefix)
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| default_remote_prefix_for_dir(local, &existing_items));
+
+    let entry = SyncFolderConfig {
+        local: local.to_path_buf(),
+        remote: resolved_remote,
+        space: resolved_space,
+    };
+    existing_items.push(entry.clone());
+
+    let toml_arr = existing_items
+        .iter()
+        .map(|item| {
+            let mut m = toml::Table::new();
+            m.insert(
+                "local".to_owned(),
+                toml::Value::String(item.local.to_string_lossy().into_owned()),
+            );
+            m.insert(
+                "remote".to_owned(),
+                toml::Value::String(item.remote.clone()),
+            );
+            if item.space != "sync" {
+                m.insert("space".to_owned(), toml::Value::String(item.space.clone()));
+            }
+            toml::Value::Table(m)
+        })
+        .collect();
+    table.insert("sync_folders".to_owned(), toml::Value::Array(toml_arr));
+    write_toml_table(cfg_path, &table)?;
+    Ok(entry)
+}
+
+pub fn remove_sync_folder(local: &Path) -> Result<bool> {
+    remove_sync_folder_from(&user_config_path(), local)
+}
+
+pub fn remove_sync_folder_from(cfg_path: &Path, local: &Path) -> Result<bool> {
+    let mut table = read_toml_table(cfg_path)?;
+    let Some(arr) = table.get_mut("sync_folders").and_then(|v| v.as_array_mut()) else {
+        return Ok(false);
+    };
+    let before = arr.len();
+    let target = local.to_string_lossy();
+    arr.retain(|v| {
+        v.as_table()
+            .and_then(|t| t.get("local"))
+            .and_then(|l| l.as_str())
+            != Some(target.as_ref())
+    });
+    let removed = arr.len() != before;
+    if arr.is_empty() {
+        table.remove("sync_folders");
+    }
+    if removed {
+        write_toml_table(cfg_path, &table)?;
+    }
+    Ok(removed)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -319,14 +596,56 @@ max_bytes = 1024
         assert_eq!(cfg.require_token().unwrap(), "secret-from-file");
         assert_eq!(cfg.device, "laptop");
         assert_eq!(cfg.max_bytes, 1024);
-        assert_eq!(cfg.downloads_dir, tmp.path().join("Downloads"));
+        assert_eq!(cfg.chute_dir, tmp.path().join("chute"));
+        assert_eq!(cfg.downloads_dir, tmp.path().join("chute").join("drop"));
+        assert_eq!(cfg.crate_dir, tmp.path().join("chute").join("crate"));
 
         env.insert("CHUTE_TOKEN".into(), "env-override".into());
         env.insert("CHUTE_DEVICE".into(), "water".into());
         env.insert("CHUTE_MAX_BYTES".into(), "4096".into());
+        env.insert(
+            "CHUTE_DEFAULT_DIR".into(),
+            tmp.path().join("chute").to_string_lossy().into_owned(),
+        );
         let cfg2 = Config::load_from(&env, Some(&cfg_path)).unwrap();
         assert_eq!(cfg2.require_token().unwrap(), "env-override");
         assert_eq!(cfg2.device, "water");
         assert_eq!(cfg2.max_bytes, 4096);
+        assert_eq!(cfg2.sync_dir, Some(tmp.path().join("chute").join("sync")));
+    }
+
+    #[test]
+    fn chute_dir_and_extra_sync_folders_persist_lowercase() {
+        let tmp = TempDir::new().unwrap();
+        let cfg_path = tmp.path().join("config.toml");
+        let custom_root = tmp.path().join("mychute");
+        save_chute_dir_to(&cfg_path, &custom_root).unwrap();
+
+        let wallpapers = tmp.path().join("My Wallpapers");
+        let added = add_sync_folder_to(&cfg_path, &wallpapers, None, None).unwrap();
+        assert_eq!(added.remote, "my-wallpapers");
+
+        let wallpapers2 = tmp.path().join("other").join("My Wallpapers");
+        let added2 = add_sync_folder_to(&cfg_path, &wallpapers2, None, None).unwrap();
+        assert_eq!(added2.remote, "my-wallpapers-2");
+
+        let mut env = HashMap::new();
+        env.insert("HOME".into(), tmp.path().to_string_lossy().into_owned());
+        env.insert(
+            "CHUTE_DEFAULT_DIR".into(),
+            tmp.path().join("chute").to_string_lossy().into_owned(),
+        );
+        let cfg = Config::load_from(&env, Some(&cfg_path)).unwrap();
+        assert_eq!(cfg.chute_dir, custom_root);
+        assert_eq!(cfg.sync_dir, Some(custom_root.join("sync")));
+        assert_eq!(cfg.downloads_dir, custom_root.join("drop"));
+        assert_eq!(cfg.crate_dir, custom_root.join("crate"));
+        assert_eq!(cfg.sync_folders.len(), 2);
+        assert_eq!(cfg.sync_folders[0].remote, "my-wallpapers");
+
+        assert!(remove_sync_folder_from(&cfg_path, &wallpapers).unwrap());
+        let cfg2 = Config::load_from(&env, Some(&cfg_path)).unwrap();
+        assert_eq!(cfg2.sync_folders.len(), 1);
+        assert_eq!(cfg2.sync_folders[0].local, wallpapers2);
     }
 }

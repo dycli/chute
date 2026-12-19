@@ -2,12 +2,15 @@ use anyhow::{Context, Result, bail};
 use chute::client::{ChuteClient, DriveCommitResult, run_with_injected_secrets};
 use chute::clipboard::Clipboard;
 use chute::clipboard::wayland::WaylandClipboard;
-use chute::config::Config;
+use chute::config::{Config, add_sync_folder, remove_sync_folder, save_chute_dir};
 use chute::drive::Space;
 use chute::store::{
     default_filename_for_mime, format_bytes, format_list_line, unique_download_path, unix_now,
 };
-use chute::sync::{SyncStateDb, reconcile_once, run_sync_daemon};
+use chute::sync::{
+    SyncStateDb, build_sync_targets, reconcile_once, reconcile_target, run_multi_sync_daemon,
+    run_sync_daemon,
+};
 use chute::vault::{compute_totp, generate_password};
 use clap::{Parser, Subcommand};
 use std::io::{Read, Write};
@@ -33,12 +36,17 @@ enum Command {
     Watch,
     /// Run the event-driven 3-way Sync folder daemon (or a single pass with --once)
     Sync {
-        /// Local folder to sync (overrides CHUTE_SYNC_DIR; defaults to ~/chute)
+        /// Local folder to sync (overrides config; defaults to ~/chute/sync + configured folders)
         #[arg(short, long)]
         dir: Option<PathBuf>,
         /// Run a single 3-way reconciliation pass and exit
         #[arg(long)]
         once: bool,
+    },
+    /// Manage Chute's local root folder (~/chute) and additional synced folders
+    Folder {
+        #[command(subcommand)]
+        action: FolderCmd,
     },
     /// List currently online devices
     Devices {
@@ -205,6 +213,26 @@ enum Command {
 }
 
 #[derive(Subcommand, Debug)]
+enum FolderCmd {
+    /// Show Chute root folder (sync/drop/crate) and all extra synced folders
+    List,
+    /// Change Chute's root folder (moves default sync/drop/crate together)
+    Root { path: PathBuf },
+    /// Add an arbitrary local folder to two-way sync
+    Add {
+        path: PathBuf,
+        /// Optional remote subfolder name inside `sync` (defaults to lowercase folder name)
+        #[arg(long)]
+        remote: Option<String>,
+        /// Optional remote space (defaults to `sync`, or e.g. `shared-household`)
+        #[arg(long)]
+        space: Option<String>,
+    },
+    /// Stop syncing an extra local folder (leaves local and remote files intact)
+    Rm { path: PathBuf },
+}
+
+#[derive(Subcommand, Debug)]
 enum UserCmd {
     /// List accounts
     List,
@@ -310,27 +338,105 @@ async fn main() -> Result<()> {
         Command::Serve => chute::server::serve(&config).await,
         Command::Watch => chute::watch::run(&config).await,
         Command::Sync { dir, once } => {
-            let sync_dir = dir
-                .or_else(|| config.sync_dir.clone())
-                .unwrap_or_else(default_sync_dir);
-            if once {
-                let client = build_client(&config)?;
-                let state_db = SyncStateDb::open(&config.data_dir.join("sync-state.db"))?;
-                let stats = reconcile_once(&client, &sync_dir, &state_db).await?;
-                println!(
-                    "synced {}: pushed={} pulled={} del_local={} del_remote={} conflicts={}",
-                    sync_dir.display(),
-                    stats.pushed,
-                    stats.pulled,
-                    stats.deleted_local,
-                    stats.deleted_remote,
-                    stats.conflicts
-                );
-                Ok(())
+            if let Some(explicit_dir) = dir {
+                if once {
+                    let client = build_client(&config)?;
+                    let state_db = SyncStateDb::open(&config.data_dir.join("sync-state.db"))?;
+                    let stats = reconcile_once(&client, &explicit_dir, &state_db).await?;
+                    println!(
+                        "synced {}: pushed={} pulled={} del_local={} del_remote={} conflicts={}",
+                        explicit_dir.display(),
+                        stats.pushed,
+                        stats.pulled,
+                        stats.deleted_local,
+                        stats.deleted_remote,
+                        stats.conflicts
+                    );
+                    Ok(())
+                } else {
+                    run_sync_daemon(&config, explicit_dir).await
+                }
             } else {
-                run_sync_daemon(&config, sync_dir).await
+                let mut effective_cfg = config.clone();
+                if effective_cfg.sync_dir.is_none() {
+                    effective_cfg.sync_dir = Some(effective_cfg.chute_dir.join("sync"));
+                }
+                let targets = build_sync_targets(&effective_cfg);
+                if once {
+                    let client = build_client(&effective_cfg)?;
+                    for target in &targets {
+                        let state_db =
+                            SyncStateDb::open(&target.state_db_path(&effective_cfg.data_dir))?;
+                        let stats = reconcile_target(&client, target, &state_db).await?;
+                        println!(
+                            "synced {}: pushed={} pulled={} del_local={} del_remote={} conflicts={}",
+                            target.local_dir.display(),
+                            stats.pushed,
+                            stats.pulled,
+                            stats.deleted_local,
+                            stats.deleted_remote,
+                            stats.conflicts
+                        );
+                    }
+                    Ok(())
+                } else {
+                    run_multi_sync_daemon(&effective_cfg, targets).await
+                }
             }
         }
+        Command::Folder { action } => match action {
+            FolderCmd::List => {
+                let sync_path = config
+                    .sync_dir
+                    .clone()
+                    .unwrap_or_else(|| config.chute_dir.join("sync"));
+                println!("root:  {}", config.chute_dir.display());
+                println!("sync:  {}  -> sync:/", sync_path.display());
+                println!("drop:  {}", config.downloads_dir.display());
+                println!("crate: {}", config.crate_dir.display());
+                if config.sync_folders.is_empty() {
+                    println!("extra: (none)");
+                } else {
+                    for f in &config.sync_folders {
+                        println!("extra: {}  -> {}:/{}", f.local.display(), f.space, f.remote);
+                    }
+                }
+                Ok(())
+            }
+            FolderCmd::Root { path } => {
+                let abs = resolve_cli_path(&path)?;
+                save_chute_dir(&abs)?;
+                restart_chute_watch();
+                println!("chute root set to {}", abs.display());
+                Ok(())
+            }
+            FolderCmd::Add {
+                path,
+                remote,
+                space,
+            } => {
+                let abs = resolve_cli_path(&path)?;
+                let entry = add_sync_folder(&abs, remote.as_deref(), space.as_deref())?;
+                restart_chute_watch();
+                println!(
+                    "added synced folder {} -> {}:/{}",
+                    entry.local.display(),
+                    entry.space,
+                    entry.remote
+                );
+                Ok(())
+            }
+            FolderCmd::Rm { path } => {
+                let abs = resolve_cli_path(&path)?;
+                if remove_sync_folder(&abs)? {
+                    restart_chute_watch();
+                    println!("removed synced folder {}", abs.display());
+                } else {
+                    println!("not configured: {}", abs.display());
+                }
+                Ok(())
+            }
+        },
         Command::Devices { json } => {
             let client = build_client(&config)?;
             let devices = client.list_devices().await?;
@@ -821,11 +927,24 @@ fn build_client(config: &Config) -> Result<ChuteClient> {
     ChuteClient::new(config.url.clone(), token, config.device.clone())
 }
 
-fn default_sync_dir() -> PathBuf {
-    std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .map(|h| h.join("chute"))
-        .unwrap_or_else(|| PathBuf::from("chute"))
+fn resolve_cli_path(path: &std::path::Path) -> Result<PathBuf> {
+    if path.is_absolute() {
+        Ok(path.to_path_buf())
+    } else {
+        Ok(std::env::current_dir()?.join(path))
+    }
+}
+
+fn restart_chute_watch() {
+    #[cfg(target_os = "linux")]
+    {
+        let _ = std::process::Command::new("systemctl")
+            .args(["--user", "try-restart", "chute-watch.service"])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn();
+    }
 }
 
 fn parse_spec(spec: &str) -> Result<(Space, String)> {

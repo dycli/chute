@@ -347,10 +347,11 @@ pub async fn run(config: &Config) -> Result<()> {
         run_sse_loop(remote_watcher).await;
     });
 
-    let sync_task = config.sync_dir.clone().map(|sync_dir| {
+    let targets = crate::sync::build_sync_targets(config);
+    let sync_task = (!targets.is_empty()).then(|| {
         let cfg_clone = config.clone();
         tokio::spawn(async move {
-            if let Err(e) = crate::sync::run_sync_daemon(&cfg_clone, sync_dir).await {
+            if let Err(e) = crate::sync::run_multi_sync_daemon(&cfg_clone, targets).await {
                 warn!("chute sync daemon exited with error: {e:#}");
             }
         })
