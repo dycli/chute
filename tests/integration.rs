@@ -1819,3 +1819,72 @@ async fn version_history_diff_restore_snapshots_rewind_and_retention() {
         "snapshot-pinned revision must survive retention pruning"
     );
 }
+
+#[tokio::test]
+async fn graceful_shutdown_drains_open_sse_streams_immediately() {
+    let tmp = TempDir::new().unwrap();
+    let store = Arc::new(Store::open(tmp.path(), 3600, 3600).unwrap());
+    let token = "test-shutdown-token".to_owned();
+    let state = AppState::new(store, token.clone(), 1024 * 1024, None);
+    let app = build_router(state.clone());
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let base_url = format!("http://{addr}");
+
+    let shutdown_state = state.clone();
+    let server_handle = tokio::spawn(async move {
+        axum::serve(listener, app)
+            .with_graceful_shutdown(async move {
+                shutdown_state.wait_for_shutdown().await;
+            })
+            .await
+            .unwrap();
+    });
+
+    // Open a long-lived SSE stream and confirm presence is live.
+    let http = reqwest::Client::new();
+    let resp = http
+        .get(format!("{base_url}/api/events?device=sse-drain-test"))
+        .header(AUTHORIZATION, format!("Bearer {token}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert!(
+        state
+            .presence
+            .list_for_user(1)
+            .iter()
+            .any(|d| d.device == "sse-drain-test"),
+        "SSE client should be registered in presence map"
+    );
+
+    let mut body = resp.bytes_stream();
+
+    // Trigger shutdown while the SSE connection is still open.
+    state.trigger_shutdown();
+
+    // SSE stream must reach EOF quickly rather than hanging until systemd SIGKILL.
+    let eof = tokio::time::timeout(Duration::from_secs(2), async {
+        while let Some(chunk) = body.next().await {
+            chunk.unwrap();
+        }
+    })
+    .await;
+    assert!(eof.is_ok(), "SSE stream must close cleanly on shutdown");
+
+    // Server future must also finish promptly.
+    let drained = tokio::time::timeout(Duration::from_secs(2), server_handle).await;
+    assert!(
+        drained.is_ok(),
+        "axum::serve graceful shutdown must finish quickly with open SSE clients"
+    );
+    drained.unwrap().unwrap();
+
+    // PresenceGuard must have cleaned up the disconnected device.
+    assert!(
+        state.presence.list_for_user(1).is_empty(),
+        "presence map should be empty after SSE shutdown drain"
+    );
+}

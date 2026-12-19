@@ -29,7 +29,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use subtle::ConstantTimeEq;
-use tokio::sync::broadcast;
+use tokio::sync::{broadcast, watch};
 use tokio_stream::wrappers::BroadcastStream;
 use tokio_util::io::ReaderStream;
 use tracing::{info, warn};
@@ -154,6 +154,7 @@ pub struct AppState {
     pub apk_path: Option<PathBuf>,
     pub public_url: Option<String>,
     pub events_tx: broadcast::Sender<SseMessage>,
+    pub shutdown_tx: watch::Sender<bool>,
     pub presence: Arc<PresenceMap>,
     pub whois: Arc<TailscaleWhoIs>,
 }
@@ -187,6 +188,7 @@ impl AppState {
         tailscale_socket: Option<PathBuf>,
     ) -> Arc<Self> {
         let (events_tx, _) = broadcast::channel(512);
+        let (shutdown_tx, _) = watch::channel(false);
         Arc::new(Self {
             store,
             token,
@@ -194,6 +196,7 @@ impl AppState {
             apk_path,
             public_url,
             events_tx,
+            shutdown_tx,
             presence: Arc::new(PresenceMap::default()),
             whois: Arc::new(TailscaleWhoIs::new(tailscale_socket)),
         })
@@ -202,6 +205,17 @@ impl AppState {
     /// Subscribe to real-time in-process Drop, Sync, Crate, Vault, Approval, and Presence events.
     pub fn subscribe_events(&self) -> broadcast::Receiver<SseMessage> {
         self.events_tx.subscribe()
+    }
+
+    /// Signal all long-lived server streams (SSE) and listeners to shut down cleanly.
+    pub fn trigger_shutdown(&self) {
+        let _ = self.shutdown_tx.send(true);
+    }
+
+    /// Resolves once [`Self::trigger_shutdown`] has been called.
+    pub async fn wait_for_shutdown(&self) {
+        let mut rx = self.shutdown_tx.subscribe();
+        let _ = rx.wait_for(|&stopped| stopped).await;
     }
 }
 
@@ -540,32 +554,76 @@ pub async fn serve(config: &Config) -> Result<()> {
         }
     });
 
+    let signal_state = state.clone();
+    let signal_handle = tokio::spawn(async move {
+        shutdown_signal().await;
+        info!("shutdown signal received, draining connections");
+        signal_state.trigger_shutdown();
+    });
+
     // Optional strictly isolated public-share HTTP listener (serves ONLY /s/* and /u/*)
-    let public_handle = if let Some(pub_addr) = config.public_listen.as_deref() {
+    let mut public_handle = if let Some(pub_addr) = config.public_listen.as_deref() {
         let pub_listener = tokio::net::TcpListener::bind(pub_addr)
             .await
             .with_context(|| format!("binding public share listener on {pub_addr}"))?;
         info!("chute public share door listening on {pub_addr} (/s/* and /u/* only)");
         let pub_app = build_public_router(state.clone());
+        let pub_shutdown = state.clone();
         Some(tokio::spawn(async move {
             let _ = axum::serve(pub_listener, pub_app)
-                .with_graceful_shutdown(shutdown_signal())
+                .with_graceful_shutdown(async move {
+                    pub_shutdown.wait_for_shutdown().await;
+                })
                 .await;
         }))
     } else {
         None
     };
 
-    let app = build_router(state);
+    let app = build_router(state.clone());
     let listener = tokio::net::TcpListener::bind(&config.listen)
         .await
         .with_context(|| format!("binding HTTP listener on {}", config.listen))?;
     info!("chute server listening on {}", config.listen);
 
-    let result = axum::serve(listener, app)
-        .with_graceful_shutdown(shutdown_signal())
-        .await
-        .context("HTTP server error");
+    let main_shutdown = state.clone();
+    let mut main_handle = tokio::spawn(async move {
+        axum::serve(listener, app)
+            .with_graceful_shutdown(async move {
+                main_shutdown.wait_for_shutdown().await;
+            })
+            .await
+            .context("HTTP server error")
+    });
+
+    const DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
+    let result = tokio::select! {
+        res = &mut main_handle => match res {
+            Ok(inner) => inner,
+            Err(e) => Err(anyhow::anyhow!("HTTP server task panicked: {e}")),
+        },
+        _ = state.wait_for_shutdown() => {
+            let main_res = match tokio::time::timeout(DRAIN_TIMEOUT, &mut main_handle).await {
+                Ok(Ok(inner)) => inner,
+                Ok(Err(e)) => Err(anyhow::anyhow!("HTTP server task panicked: {e}")),
+                Err(_) => {
+                    warn!("graceful drain exceeded {}s, forcing exit", DRAIN_TIMEOUT.as_secs());
+                    main_handle.abort();
+                    Ok(())
+                }
+            };
+            if let Some(mut pub_h) = public_handle.take()
+                && tokio::time::timeout(Duration::from_secs(1), &mut pub_h)
+                    .await
+                    .is_err()
+            {
+                pub_h.abort();
+            }
+            main_res
+        }
+    };
+
+    signal_handle.abort();
     prune_handle.abort();
     if let Some(h) = public_handle {
         h.abort();
@@ -2105,48 +2163,53 @@ async fn sse_events(
     });
 
     let rx = state.events_tx.subscribe();
-    let stream = BroadcastStream::new(rx).filter_map(move |msg| {
-        let _keep_alive_guard = guard.clone();
-        async move {
-            match msg {
-                Ok(SseMessage::Item { owner_id, item }) if owner_id == uid => {
-                    let data = serde_json::to_string(&item).ok()?;
-                    Some(Ok::<Event, Infallible>(
-                        Event::default().event("item").data(data),
-                    ))
+    let shutdown_state = state.clone();
+    let stream = BroadcastStream::new(rx)
+        .filter_map(move |msg| {
+            let _keep_alive_guard = guard.clone();
+            async move {
+                match msg {
+                    Ok(SseMessage::Item { owner_id, item }) if owner_id == uid => {
+                        let data = serde_json::to_string(&item).ok()?;
+                        Some(Ok::<Event, Infallible>(
+                            Event::default().event("item").data(data),
+                        ))
+                    }
+                    Ok(SseMessage::Deleted { owner_id, id }) if owner_id == uid => {
+                        Some(Ok(Event::default()
+                            .event("deleted")
+                            .data(json!({ "id": id }).to_string())))
+                    }
+                    Ok(SseMessage::Cleared { owner_id }) if owner_id == uid => {
+                        Some(Ok(Event::default().event("cleared").data("{}")))
+                    }
+                    Ok(SseMessage::DriveChanged { space, rev, path }) => Some(Ok(Event::default()
+                        .event("drive")
+                        .data(json!({ "space": space, "rev": rev, "path": path }).to_string()))),
+                    Ok(SseMessage::VaultChanged {
+                        vault_id,
+                        item_id,
+                        rev,
+                    }) => Some(Ok(Event::default().event("vault").data(
+                        json!({ "vault_id": vault_id, "item_id": item_id, "rev": rev }).to_string(),
+                    ))),
+                    Ok(SseMessage::ApprovalUpdated {
+                        user_id,
+                        approval_id,
+                        status,
+                    }) if user_id == uid => Some(Ok(Event::default()
+                        .event("approval")
+                        .data(json!({ "id": approval_id, "status": status }).to_string()))),
+                    Ok(SseMessage::PresenceChanged { user_id }) if user_id == uid => {
+                        Some(Ok(Event::default().event("presence").data("{}")))
+                    }
+                    _ => None,
                 }
-                Ok(SseMessage::Deleted { owner_id, id }) if owner_id == uid => {
-                    Some(Ok(Event::default()
-                        .event("deleted")
-                        .data(json!({ "id": id }).to_string())))
-                }
-                Ok(SseMessage::Cleared { owner_id }) if owner_id == uid => {
-                    Some(Ok(Event::default().event("cleared").data("{}")))
-                }
-                Ok(SseMessage::DriveChanged { space, rev, path }) => Some(Ok(Event::default()
-                    .event("drive")
-                    .data(json!({ "space": space, "rev": rev, "path": path }).to_string()))),
-                Ok(SseMessage::VaultChanged {
-                    vault_id,
-                    item_id,
-                    rev,
-                }) => Some(Ok(Event::default().event("vault").data(
-                    json!({ "vault_id": vault_id, "item_id": item_id, "rev": rev }).to_string(),
-                ))),
-                Ok(SseMessage::ApprovalUpdated {
-                    user_id,
-                    approval_id,
-                    status,
-                }) if user_id == uid => Some(Ok(Event::default()
-                    .event("approval")
-                    .data(json!({ "id": approval_id, "status": status }).to_string()))),
-                Ok(SseMessage::PresenceChanged { user_id }) if user_id == uid => {
-                    Some(Ok(Event::default().event("presence").data("{}")))
-                }
-                _ => None,
             }
-        }
-    });
+        })
+        .take_until(Box::pin(async move {
+            shutdown_state.wait_for_shutdown().await;
+        }));
 
     let sse = Sse::new(stream).keep_alive(
         KeepAlive::new()
