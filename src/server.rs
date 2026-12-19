@@ -35,6 +35,8 @@ use tokio_util::io::ReaderStream;
 use tracing::{info, warn};
 
 const WEB_HTML: &str = include_str!("web.html");
+const ICON_64_PNG: &[u8] = include_bytes!("../assets/icon-64.png");
+const ICON_192_PNG: &[u8] = include_bytes!("../assets/icon-192.png");
 
 #[derive(Debug, Clone)]
 pub enum SseMessage {
@@ -398,6 +400,8 @@ pub fn build_router(state: Arc<AppState>) -> Router {
     Router::new()
         .route("/health", get(health))
         .route("/", get(index_html))
+        .route("/favicon.png", get(favicon_png))
+        .route("/icon.png", get(icon_png))
         .route("/chute.apk", get(serve_apk))
         .nest("/api", api)
         .merge(public_routes())
@@ -673,6 +677,26 @@ async fn list_devices(
 
 async fn index_html() -> Html<&'static str> {
     Html(WEB_HTML)
+}
+
+async fn favicon_png() -> impl IntoResponse {
+    (
+        [
+            (header::CONTENT_TYPE, "image/png"),
+            (header::CACHE_CONTROL, "public, max-age=86400"),
+        ],
+        ICON_64_PNG,
+    )
+}
+
+async fn icon_png() -> impl IntoResponse {
+    (
+        [
+            (header::CONTENT_TYPE, "image/png"),
+            (header::CACHE_CONTROL, "public, max-age=86400"),
+        ],
+        ICON_192_PNG,
+    )
 }
 
 async fn serve_apk(State(state): State<Arc<AppState>>) -> std::result::Result<Response, ApiError> {

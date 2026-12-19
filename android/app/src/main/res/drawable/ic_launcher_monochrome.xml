@@ -4,18 +4,18 @@
     android:height="108dp"
     android:viewportWidth="108"
     android:viewportHeight="108">
+    <!-- Single 90-degree twisting chute pipe silhouette for Material You themed icons -->
     <path
         android:fillColor="@android:color/transparent"
-        android:pathData="M54,28 L54,58 M42,47 L54,59 L66,47"
+        android:pathData="M46,24 L46,38 C46,41 48,43 51,43 L66,43 C69,43 71,45 71,48 L71,62 C71,65 69,67 66,67 L38,67 C35,67 33,65 33,62 L33,54 C33,51 35,49 38,49 L52,49 C55,49 57,51 57,54 L57,80"
         android:strokeColor="#000000"
         android:strokeLineCap="round"
         android:strokeLineJoin="round"
         android:strokeWidth="6.5" />
     <path
         android:fillColor="@android:color/transparent"
-        android:pathData="M31,58 L35,73 C36,76.5 39,79 42.5,79 L65.5,79 C69,79 72,76.5 73,73 L77,58"
+        android:pathData="M40,24 L52,24 M51,80 L63,80"
         android:strokeColor="#000000"
         android:strokeLineCap="round"
-        android:strokeLineJoin="round"
         android:strokeWidth="6.5" />
 </vector>
