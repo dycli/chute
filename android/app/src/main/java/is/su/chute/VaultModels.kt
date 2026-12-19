@@ -123,7 +123,10 @@ data class DecryptedVaultItem(
     val secret: String get() = data.optString("secret", "")
     val rpId: String get() = data.optString("rp_id", "")
     val userName: String get() = data.optString("user_name", "")
+    val userDisplayName: String get() = data.optString("user_display_name", "").ifBlank { userName }
+    val userHandle: String get() = data.optString("user_handle", "")
     val credentialId: String get() = data.optString("credential_id", "")
+    val privateJwk: String get() = data.optString("private_jwk", "")
     val publicKey: String get() = data.optString("public_key", "")
     val privateKey: String get() = data.optString("private_key", "")
     val notes: String get() = data.optString("notes", "")

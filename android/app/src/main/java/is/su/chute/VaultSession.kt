@@ -47,6 +47,9 @@ object VaultSession {
     fun isUnlocked(): Boolean = masterKey != null && privateKeyPkcs8 != null
 
     @Synchronized
+    fun exportMasterKeyCopy(): ByteArray? = masterKey?.copyOf()
+
+    @Synchronized
     fun lock() {
         masterKey?.fill(0)
         privateKeyPkcs8?.fill(0)
@@ -98,6 +101,60 @@ object VaultSession {
         val res = ChuteApi.listPendingApprovals(config)
         if (res is ApiResult.Success) {
             _state.update { it.copy(pendingApprovals = res.data) }
+        }
+    }
+
+    fun unlockWithMasterKey(config: ChuteConfig, mk: ByteArray): Result<Unit> {
+        _state.update { it.copy(busy = true, error = null) }
+        return try {
+            val prof = when (val res = ChuteApi.getVaultProfile(config)) {
+                is ApiResult.Success -> res.data
+                is ApiResult.Unauthorized -> error("Unauthorized")
+                is ApiResult.NetworkError -> error(res.message)
+                is ApiResult.HttpError -> error(res.message)
+            } ?: error("No Vault profile found yet.")
+            profile = prof
+
+            val checkBytes = runCatching {
+                VaultCrypto.aesGcmDecrypt(
+                    key = mk,
+                    nonce = VaultCrypto.b64Dec(prof.keyCheckNonce),
+                    aad = "chute-vault-check".toByteArray(StandardCharsets.UTF_8),
+                    ciphertext = VaultCrypto.b64Dec(prof.keyCheckCt),
+                )
+            }.getOrElse {
+                mk.fill(0)
+                error("Biometric key mismatch — enter master password.")
+            }
+            if (String(checkBytes, StandardCharsets.UTF_8) != "chute-ok-v1") {
+                mk.fill(0)
+                error("Biometric key mismatch — enter master password.")
+            }
+
+            val privDer = VaultCrypto.aesGcmDecrypt(
+                key = mk,
+                nonce = VaultCrypto.b64Dec(prof.encPrivateNonce),
+                aad = "chute-vault-privkey".toByteArray(StandardCharsets.UTF_8),
+                ciphertext = VaultCrypto.b64Dec(prof.encPrivateKey),
+            )
+
+            synchronized(this) {
+                masterKey?.fill(0)
+                privateKeyPkcs8?.fill(0)
+                vaultKeys.values.forEach { it.fill(0) }
+                vaultKeys.clear()
+                masterKey = mk
+                privateKeyPkcs8 = privDer
+            }
+
+            reloadVaultsAndItems(config)
+            _state.update { it.copy(unlocked = true, profileLoaded = true, hasProfile = true, busy = false, error = null) }
+            Result.success(Unit)
+        } catch (e: Exception) {
+            mk.fill(0)
+            val msg = e.message ?: "Unlock failed"
+            _state.update { it.copy(busy = false, error = msg) }
+            Result.failure(e)
         }
     }
 
@@ -458,6 +515,25 @@ object VaultSession {
         }
         return emptyList()
     }
+
+    fun matchPasskeysForRp(
+        rpId: String,
+        origin: String? = null,
+        allowCredentialIds: Set<String> = emptySet(),
+    ): List<DecryptedVaultItem> {
+        val targetRp = rpId.trim().lowercase()
+        return _state.value.items.filter { item ->
+            if (item.kind != "passkey" || item.privateJwk.isBlank()) return@filter false
+            val itemRp = item.rpId.trim().lowercase()
+            val rpOk = itemRp == targetRp ||
+                (!origin.isNullOrBlank() && itemRp.isNotBlank() && VaultCrypto.rpIdMatchesOrigin(itemRp, origin))
+            if (!rpOk) return@filter false
+            allowCredentialIds.isEmpty() || item.credentialId in allowCredentialIds
+        }
+    }
+
+    fun findItemById(itemId: String): DecryptedVaultItem? =
+        _state.value.items.firstOrNull { it.id == itemId }
 
     fun allCards(): List<DecryptedVaultItem> = _state.value.items.filter { it.kind == "card" }
 }

@@ -1,12 +1,24 @@
 package `is`.su.chute
 
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.ByteArrayOutputStream
+import java.math.BigInteger
 import java.net.URI
 import java.nio.ByteBuffer
 import java.nio.charset.StandardCharsets
+import java.security.AlgorithmParameters
 import java.security.KeyFactory
 import java.security.KeyPairGenerator
+import java.security.MessageDigest
+import java.security.PrivateKey
 import java.security.SecureRandom
+import java.security.Signature
+import java.security.interfaces.ECPrivateKey
+import java.security.interfaces.ECPublicKey
 import java.security.spec.ECGenParameterSpec
+import java.security.spec.ECParameterSpec
+import java.security.spec.ECPrivateKeySpec
 import java.security.spec.PKCS8EncodedKeySpec
 import java.security.spec.X509EncodedKeySpec
 import java.util.Base64
@@ -46,6 +58,15 @@ object VaultCrypto {
     fun b64Enc(bytes: ByteArray): String = Base64.getEncoder().encodeToString(bytes)
 
     fun b64Dec(str: String): ByteArray = Base64.getDecoder().decode(str.trim())
+
+    fun b64UrlEnc(bytes: ByteArray): String = Base64.getUrlEncoder().withoutPadding().encodeToString(bytes)
+
+    fun b64UrlDec(str: String): ByteArray {
+        val clean = str.trim().replace('+', '-').replace('/', '_')
+        return Base64.getUrlDecoder().decode(clean)
+    }
+
+    fun sha256(bytes: ByteArray): ByteArray = MessageDigest.getInstance("SHA-256").digest(bytes)
 
     fun randomBytes(len: Int): ByteArray = ByteArray(len).also { rng.nextBytes(it) }
 
@@ -484,5 +505,312 @@ object VaultCrypto {
             return matchLoginForWebDomain(title, "", emptyList(), reversedDomain)
         }
         return 0
+    }
+
+    // ---- FIDO2 / WebAuthn Level 2/3 software passkey engine (matches extension/crypto.js) ----
+    private val CHUTE_AAGUID = byteArrayOf(
+        0xc4.toByte(), 0x07, 0xe0.toByte(), 0x01, 0x5a, 0x1f, 0x4c, 0x8a.toByte(),
+        0x9e.toByte(), 0x2b, 0x7d, 0x1c, 0x6f, 0x8e.toByte(), 0x3a, 0x01,
+    )
+
+    private fun cborWriteHead(out: ByteArrayOutputStream, major: Int, n: Int) {
+        val m = major shl 5
+        when {
+            n < 24 -> out.write(m or n)
+            n < 0x100 -> {
+                out.write(m or 24)
+                out.write(n)
+            }
+            n < 0x10000 -> {
+                out.write(m or 25)
+                out.write((n ushr 8) and 0xFF)
+                out.write(n and 0xFF)
+            }
+            else -> {
+                out.write(m or 26)
+                out.write((n ushr 24) and 0xFF)
+                out.write((n ushr 16) and 0xFF)
+                out.write((n ushr 8) and 0xFF)
+                out.write(n and 0xFF)
+            }
+        }
+    }
+
+    private fun cborWriteValue(out: ByteArrayOutputStream, v: Any) {
+        when (v) {
+            is Int -> {
+                if (v >= 0) cborWriteHead(out, 0, v) else cborWriteHead(out, 1, -1 - v)
+            }
+            is ByteArray -> {
+                cborWriteHead(out, 2, v.size)
+                out.write(v)
+            }
+            is String -> {
+                val b = v.toByteArray(StandardCharsets.UTF_8)
+                cborWriteHead(out, 3, b.size)
+                out.write(b)
+            }
+            is Map<*, *> -> {
+                cborWriteHead(out, 5, v.size)
+                for ((k, mv) in v.entries) {
+                    cborWriteValue(out, k!!)
+                    cborWriteValue(out, mv!!)
+                }
+            }
+            else -> error("Unsupported CBOR value: ${v::class.java}")
+        }
+    }
+
+    private fun cborEncode(v: Any): ByteArray = ByteArrayOutputStream().also { cborWriteValue(it, v) }.toByteArray()
+
+    private fun toUnsignedFixed(bi: BigInteger, size: Int): ByteArray {
+        val raw = bi.toByteArray()
+        val out = ByteArray(size)
+        if (raw.size == size) return raw
+        if (raw.size > size) {
+            System.arraycopy(raw, raw.size - size, out, 0, size)
+        } else {
+            System.arraycopy(raw, 0, out, size - raw.size, raw.size)
+        }
+        return out
+    }
+
+    private fun ecCurveSpec(crv: String): Pair<ECParameterSpec, String> {
+        val (stdName, sigAlg) = when (crv) {
+            "P-384" -> "secp384r1" to "SHA384withECDSA"
+            "P-521" -> "secp521r1" to "SHA512withECDSA"
+            else -> "secp256r1" to "SHA256withECDSA"
+        }
+        val params = AlgorithmParameters.getInstance("EC").apply {
+            init(ECGenParameterSpec(stdName))
+        }.getParameterSpec(ECParameterSpec::class.java)
+        return params to sigAlg
+    }
+
+    fun rpIdMatchesOrigin(rpId: String, origin: String): Boolean {
+        val rp = rpId.trim().lowercase(Locale.US).trimEnd('.')
+        val o = origin.trim()
+        if (rp.isEmpty() || o.isEmpty()) return false
+        // Native Android app origins (verified by OS via Digital Asset Links / signing cert)
+        if (o.startsWith("android:apk-key-hash:", ignoreCase = true)) return true
+        val host = parsePageHost(o)
+        if (host.isEmpty()) return false
+        if (rp == host) return true
+        if (host == "localhost" || host.contains(':') || host.all { it.isDigit() || it == '.' }) return false
+        if (!host.endsWith(".$rp")) return false
+        val reg = extractRegistrableDomain(host)
+        return rp.length >= reg.length && (rp == reg || rp.endsWith(".$reg"))
+    }
+
+    private fun importPasskeyPrivateKey(rawKeyStr: String): Pair<PrivateKey, String> {
+        val trimmed = rawKeyStr.trim()
+        if (trimmed.startsWith("{")) {
+            val jwk = JSONObject(trimmed)
+            val kty = jwk.optString("kty", "EC")
+            if (kty == "EC") {
+                val crv = jwk.optString("crv", "P-256")
+                val (ecSpec, sigAlg) = ecCurveSpec(crv)
+                val d = BigInteger(1, b64UrlDec(jwk.getString("d")))
+                val priv = KeyFactory.getInstance("EC").generatePrivate(ECPrivateKeySpec(d, ecSpec))
+                return priv to sigAlg
+            }
+            error("Unsupported JWK key type $kty")
+        }
+        // PKCS#8 PEM fallback (e.g. KeePassXC KPEX_PASSKEY_PRIVATE_KEY_PEM)
+        val b64 = trimmed.replace(Regex("-----[^-]+-----"), "").replace(Regex("\\s+"), "")
+        val der = b64Dec(b64)
+        val kf = KeyFactory.getInstance("EC")
+        val priv = kf.generatePrivate(PKCS8EncodedKeySpec(der))
+        val bitLen = (priv as? ECPrivateKey)?.params?.curve?.field?.fieldSize ?: 256
+        val sigAlg = when {
+            bitLen >= 500 -> "SHA512withECDSA"
+            bitLen >= 380 -> "SHA384withECDSA"
+            else -> "SHA256withECDSA"
+        }
+        return priv to sigAlg
+    }
+
+    data class CreatedPasskeyResult(
+        val vaultPayload: JSONObject,
+        val registrationResponseJson: String,
+    )
+
+    /**
+     * Generates a P-256 WebAuthn passkey and returns both the E2EE Vault payload
+     * and the W3C registration JSON for Android Credential Manager.
+     */
+    fun createPasskeyCredential(
+        origin: String,
+        rpId: String,
+        challengeB64Url: String,
+        userName: String,
+        userDisplayName: String,
+        userHandleB64Url: String,
+        clientDataHash: ByteArray? = null,
+        androidPackageName: String? = null,
+    ): CreatedPasskeyResult {
+        val resolvedRp = rpId.trim().lowercase(Locale.US).trimEnd('.')
+        require(rpIdMatchesOrigin(resolvedRp, origin)) {
+            "SecurityError: RP ID '$resolvedRp' does not match origin '$origin'"
+        }
+
+        val kpg = KeyPairGenerator.getInstance("EC")
+        kpg.initialize(ECGenParameterSpec("secp256r1"), rng)
+        val kp = kpg.generateKeyPair()
+        val ecPriv = kp.private as ECPrivateKey
+        val ecPub = kp.public as ECPublicKey
+
+        val xBytes = toUnsignedFixed(ecPub.w.affineX, 32)
+        val yBytes = toUnsignedFixed(ecPub.w.affineY, 32)
+        val dBytes = toUnsignedFixed(ecPriv.s, 32)
+
+        val privJwk = JSONObject()
+            .put("kty", "EC")
+            .put("crv", "P-256")
+            .put("x", b64UrlEnc(xBytes))
+            .put("y", b64UrlEnc(yBytes))
+            .put("d", b64UrlEnc(dBytes))
+            .put("ext", true)
+            .put("key_ops", JSONArray().put("sign"))
+
+        val credIdBytes = randomBytes(32)
+        val credIdB64u = b64UrlEnc(credIdBytes)
+
+        val clientDataObj = JSONObject()
+            .put("type", "webauthn.create")
+            .put("challenge", challengeB64Url)
+            .put("origin", origin)
+            .put("crossOrigin", false)
+        if (!androidPackageName.isNullOrBlank() && clientDataHash == null) {
+            clientDataObj.put("androidPackageName", androidPackageName)
+        }
+        val clientDataBytes = clientDataObj.toString().toByteArray(StandardCharsets.UTF_8)
+
+        val coseKey = linkedMapOf<Any, Any>(
+            1 to 2,        // kty: EC2
+            3 to -7,       // alg: ES256
+            -1 to 1,       // crv: P-256
+            -2 to xBytes,
+            -3 to yBytes,
+        )
+        val coseBytes = cborEncode(coseKey)
+        val rpIdHash = sha256(resolvedRp.toByteArray(StandardCharsets.UTF_8))
+
+        // Flags: UP (0x01) | UV (0x04) | BE (0x08) | BS (0x10) | AT (0x40) = 0x5D
+        val authData = ByteArrayOutputStream().apply {
+            write(rpIdHash)
+            write(0x5D)
+            write(ByteArray(4)) // signCount = 0 (synced passkey standard)
+            write(CHUTE_AAGUID)
+            write((credIdBytes.size ushr 8) and 0xFF)
+            write(credIdBytes.size and 0xFF)
+            write(credIdBytes)
+            write(coseBytes)
+        }.toByteArray()
+
+        val attObj = cborEncode(
+            linkedMapOf<Any, Any>(
+                "fmt" to "none",
+                "attStmt" to emptyMap<Any, Any>(),
+                "authData" to authData,
+            )
+        )
+
+        val spkiBytes = kp.public.encoded
+        val regResp = JSONObject()
+            .put("id", credIdB64u)
+            .put("rawId", credIdB64u)
+            .put("type", "public-key")
+            .put("authenticatorAttachment", "platform")
+            .put("clientExtensionResults", JSONObject())
+            .put(
+                "response",
+                JSONObject()
+                    .put("clientDataJSON", b64UrlEnc(clientDataBytes))
+                    .put("attestationObject", b64UrlEnc(attObj))
+                    .put("authenticatorData", b64UrlEnc(authData))
+                    .put("publicKey", b64UrlEnc(spkiBytes))
+                    .put("publicKeyAlgorithm", -7)
+                    .put("transports", JSONArray().put("internal").put("hybrid")),
+            )
+
+        val payload = JSONObject()
+            .put("title", if (userName.isNotBlank()) "$resolvedRp ($userName)" else "Passkey ($resolvedRp)")
+            .put("rp_id", resolvedRp)
+            .put("user_name", userName)
+            .put("user_display_name", userDisplayName.ifBlank { userName })
+            .put("user_handle", userHandleB64Url)
+            .put("credential_id", credIdB64u)
+            .put("private_jwk", privJwk.toString())
+            .put("public_spki", b64Enc(spkiBytes))
+            .put("sign_count", 0)
+            .put("notes", "Created on Android ($origin)")
+
+        return CreatedPasskeyResult(
+            vaultPayload = payload,
+            registrationResponseJson = regResp.toString(),
+        )
+    }
+
+    /**
+     * Signs a WebAuthn assertion with a stored Chute passkey (JWK or KeePassXC PKCS#8 PEM).
+     * When [clientDataHash] is supplied by a privileged browser (Chrome/Brave), signs directly
+     * over `authenticatorData || clientDataHash` per Android Credential Manager spec.
+     */
+    fun signPasskeyAssertion(
+        origin: String,
+        rpId: String,
+        challengeB64Url: String,
+        credentialIdB64Url: String,
+        privateKeyRaw: String,
+        userHandleB64Url: String = "",
+        clientDataHash: ByteArray? = null,
+        androidPackageName: String? = null,
+    ): String {
+        val resolvedRp = rpId.trim().lowercase(Locale.US).trimEnd('.')
+        require(rpIdMatchesOrigin(resolvedRp, origin)) {
+            "SecurityError: RP ID '$resolvedRp' does not match origin '$origin'"
+        }
+
+        val (privKey, sigAlg) = importPasskeyPrivateKey(privateKeyRaw)
+        val clientDataObj = JSONObject()
+            .put("type", "webauthn.get")
+            .put("challenge", challengeB64Url)
+            .put("origin", origin)
+            .put("crossOrigin", false)
+        if (!androidPackageName.isNullOrBlank() && clientDataHash == null) {
+            clientDataObj.put("androidPackageName", androidPackageName)
+        }
+        val clientDataBytes = clientDataObj.toString().toByteArray(StandardCharsets.UTF_8)
+        val hashToSign = clientDataHash ?: sha256(clientDataBytes)
+
+        val rpIdHash = sha256(resolvedRp.toByteArray(StandardCharsets.UTF_8))
+        // Flags: UP (0x01) | UV (0x04) | BE (0x08) | BS (0x10) = 0x1D
+        val authData = ByteArray(37)
+        System.arraycopy(rpIdHash, 0, authData, 0, 32)
+        authData[32] = 0x1D
+
+        val sig = Signature.getInstance(sigAlg).apply {
+            initSign(privKey, rng)
+            update(authData)
+            update(hashToSign)
+        }.sign()
+
+        val respObj = JSONObject()
+            .put("clientDataJSON", b64UrlEnc(clientDataBytes))
+            .put("authenticatorData", b64UrlEnc(authData))
+            .put("signature", b64UrlEnc(sig))
+        if (userHandleB64Url.isNotBlank()) {
+            respObj.put("userHandle", userHandleB64Url)
+        }
+
+        return JSONObject()
+            .put("id", credentialIdB64Url)
+            .put("rawId", credentialIdB64Url)
+            .put("type", "public-key")
+            .put("authenticatorAttachment", "platform")
+            .put("clientExtensionResults", JSONObject())
+            .put("response", respObj)
+            .toString()
     }
 }

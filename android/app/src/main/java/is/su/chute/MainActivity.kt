@@ -6,7 +6,7 @@ import android.content.Intent
 import android.net.Uri
 import android.os.Bundle
 import android.provider.Settings
-import androidx.activity.ComponentActivity
+import androidx.fragment.app.FragmentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
@@ -120,7 +120,7 @@ import androidx.compose.ui.unit.sp
 import coil3.compose.AsyncImage
 import kotlinx.coroutines.launch
 
-class MainActivity : ComponentActivity() {
+class MainActivity : FragmentActivity() {
     private val viewModel: ChuteViewModel by viewModels()
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -289,6 +289,7 @@ private fun ChuteApp(viewModel: ChuteViewModel) {
                 }
             },
             onUnlockVault = viewModel::unlockVault,
+            onUnlockVaultWithMasterKey = viewModel::unlockVaultWithMasterKey,
             onCreateVault = viewModel::createVault,
             onLockVault = viewModel::lockVault,
             onRefreshVault = viewModel::refreshVault,
@@ -571,6 +572,7 @@ private fun ConnectedScreen(
     onMoveDriveNode: (DriveNode, String) -> Unit,
     onDeleteDriveNode: (DriveNode) -> Unit,
     onUnlockVault: (String) -> Unit,
+    onUnlockVaultWithMasterKey: (ByteArray) -> Unit,
     onCreateVault: (String) -> Unit,
     onLockVault: () -> Unit,
     onRefreshVault: () -> Unit,
@@ -852,6 +854,7 @@ private fun ConnectedScreen(
                     VaultTabContent(
                         vaultState = vaultState,
                         onUnlock = onUnlockVault,
+                        onUnlockWithMasterKey = onUnlockVaultWithMasterKey,
                         onCreateVault = onCreateVault,
                         onLock = onLockVault,
                         onRefresh = onRefreshVault,

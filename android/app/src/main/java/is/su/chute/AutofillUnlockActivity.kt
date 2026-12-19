@@ -6,7 +6,6 @@ import android.content.Intent
 import android.os.Build
 import android.os.Bundle
 import android.view.autofill.AutofillManager
-import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
@@ -25,11 +24,13 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -42,6 +43,7 @@ import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.fragment.app.FragmentActivity
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -50,7 +52,7 @@ import kotlinx.coroutines.withContext
  * Unlock prompt launched on-demand by Android Autofill when Chute Vault is locked.
  * Unlocks [VaultSession] in RAM and returns the populated FillResponse directly to Android.
  */
-class AutofillUnlockActivity : ComponentActivity() {
+class AutofillUnlockActivity : FragmentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -70,7 +72,52 @@ class AutofillUnlockActivity : ComponentActivity() {
                 var password by remember { mutableStateOf("") }
                 var busy by remember { mutableStateOf(false) }
                 var error by remember { mutableStateOf<String?>(null) }
+                val bioEnrolled = remember { BiometricVaultLock.isEnrolled(this@AutofillUnlockActivity) }
                 val scope = rememberCoroutineScope()
+
+                fun finishWithUnlockedVault() {
+                    val response = structure?.let {
+                        val fields = ChuteAutofillService.parseStructure(it)
+                        ChuteAutofillService.buildUnlockedFillResponse(this@AutofillUnlockActivity, fields)
+                    }
+                    val reply = Intent().apply {
+                        if (response != null) {
+                            putExtra(AutofillManager.EXTRA_AUTHENTICATION_RESULT, response)
+                        }
+                    }
+                    setResult(Activity.RESULT_OK, reply)
+                    finish()
+                }
+
+                fun triggerBiometric() {
+                    val config = ChuteStore.get(applicationContext).getConfig() ?: return
+                    if (!BiometricVaultLock.isEnrolled(this@AutofillUnlockActivity)) return
+                    BiometricVaultLock.authenticateAndUnwrap(
+                        activity = this@AutofillUnlockActivity,
+                        subtitle = "Autofill for $targetLabel",
+                        onUnlocked = { mk ->
+                            busy = true
+                            error = null
+                            scope.launch {
+                                val res = withContext(Dispatchers.IO) {
+                                    VaultSession.unlockWithMasterKey(config, mk)
+                                }
+                                if (res.isSuccess) {
+                                    finishWithUnlockedVault()
+                                } else {
+                                    busy = false
+                                    error = res.exceptionOrNull()?.message ?: "Biometric unlock failed."
+                                }
+                            }
+                        },
+                        onFallbackToPassword = {},
+                        onError = { msg -> error = msg },
+                    )
+                }
+
+                LaunchedEffect(Unit) {
+                    if (bioEnrolled) triggerBiometric()
+                }
 
                 fun doUnlock() {
                     val config = ChuteStore.get(applicationContext).getConfig()
@@ -86,17 +133,7 @@ class AutofillUnlockActivity : ComponentActivity() {
                             VaultSession.unlock(config, password)
                         }
                         if (res.isSuccess) {
-                            val response = structure?.let {
-                                val fields = ChuteAutofillService.parseStructure(it)
-                                ChuteAutofillService.buildUnlockedFillResponse(this@AutofillUnlockActivity, fields)
-                            }
-                            val reply = Intent().apply {
-                                if (response != null) {
-                                    putExtra(AutofillManager.EXTRA_AUTHENTICATION_RESULT, response)
-                                }
-                            }
-                            setResult(Activity.RESULT_OK, reply)
-                            finish()
+                            finishWithUnlockedVault()
                         } else {
                             busy = false
                             error = res.exceptionOrNull()?.message ?: "Wrong master password."
@@ -133,6 +170,17 @@ class AutofillUnlockActivity : ComponentActivity() {
                                 fontSize = 13.sp,
                                 color = Ink.soft,
                             )
+                            if (bioEnrolled) {
+                                OutlinedButton(
+                                    onClick = { triggerBiometric() },
+                                    enabled = !busy,
+                                    modifier = Modifier.fillMaxWidth().height(44.dp),
+                                    shape = RoundedCornerShape(22.dp),
+                                    border = BorderStroke(1.dp, Ink.frame),
+                                ) {
+                                    Text("Unlock with Biometrics", color = Ink.ink)
+                                }
+                            }
                             OutlinedTextField(
                                 value = password,
                                 onValueChange = {

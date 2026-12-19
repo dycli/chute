@@ -1,9 +1,11 @@
 package `is`.su.chute
 
+import android.content.ContextWrapper
 import android.content.Intent
 import android.net.Uri
 import android.provider.Settings
 import android.view.autofill.AutofillManager
+import androidx.fragment.app.FragmentActivity
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -401,6 +403,7 @@ private fun DriveNodeRow(
 fun VaultTabContent(
     vaultState: VaultSessionState,
     onUnlock: (String) -> Unit,
+    onUnlockWithMasterKey: (ByteArray) -> Unit,
     onCreateVault: (String) -> Unit,
     onLock: () -> Unit,
     onRefresh: () -> Unit,
@@ -409,10 +412,18 @@ fun VaultTabContent(
     onDeleteItem: (DecryptedVaultItem) -> Unit,
 ) {
     val context = LocalContext.current
+    val activity = remember(context) {
+        var c = context
+        while (c is ContextWrapper && c !is FragmentActivity) c = c.baseContext
+        c as? FragmentActivity
+    }
     val autofillMgr = remember { context.getSystemService(AutofillManager::class.java) }
     var autofillEnabled by remember {
         mutableStateOf(runCatching { autofillMgr?.hasEnabledAutofillServices() == true }.getOrDefault(false))
     }
+    val bioAvailable = remember { BiometricVaultLock.canUseBiometrics(context) }
+    var bioEnrolled by remember { mutableStateOf(BiometricVaultLock.isEnrolled(context)) }
+    var bioStatusMsg by remember { mutableStateOf<String?>(null) }
 
     // Re-check autofill status periodically while on Vault tab (updates after returning from Android Settings).
     LaunchedEffect(Unit) {
@@ -464,6 +475,17 @@ fun VaultTabContent(
         VaultLockedView(
             vaultState = vaultState,
             autofillEnabled = autofillEnabled,
+            bioEnrolled = bioEnrolled && activity != null,
+            onBiometricUnlock = {
+                val act = activity ?: return@VaultLockedView
+                BiometricVaultLock.authenticateAndUnwrap(
+                    activity = act,
+                    subtitle = "Unlock Chute Vault",
+                    onUnlocked = { mk -> onUnlockWithMasterKey(mk) },
+                    onFallbackToPassword = { bioEnrolled = BiometricVaultLock.isEnrolled(context) },
+                    onError = { bioEnrolled = BiometricVaultLock.isEnrolled(context) },
+                )
+            },
             onEnableAutofill = {
                 runCatching {
                     val intent = Intent(Settings.ACTION_REQUEST_SET_AUTOFILL_SERVICE).apply {
@@ -517,8 +539,8 @@ fun VaultTabContent(
                     horizontalArrangement = Arrangement.SpaceBetween,
                 ) {
                     Column(modifier = Modifier.weight(1f)) {
-                        Text("System Autofill", fontWeight = FontWeight.SemiBold, fontSize = 13.sp, color = Ink.ink)
-                        Text("Fill logins, 2FA, and cards across Android apps & Brave.", fontSize = 11.sp, color = Ink.soft)
+                        Text("Autofill & Passkeys", fontWeight = FontWeight.SemiBold, fontSize = 13.sp, color = Ink.ink)
+                        Text("Fill passwords, 2FA, cards & passkeys across Android apps & Brave.", fontSize = 11.sp, color = Ink.soft)
                     }
                     TextButton(onClick = {
                         runCatching {
@@ -529,6 +551,69 @@ fun VaultTabContent(
                         }
                     }) {
                         Text("Enable", color = Ink.accent, fontWeight = FontWeight.SemiBold)
+                    }
+                }
+            }
+        }
+
+        if (bioAvailable && activity != null) {
+            Surface(
+                color = Ink.lift,
+                shape = RoundedCornerShape(10.dp),
+                border = BorderStroke(1.dp, Ink.hair),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 14.dp, vertical = 4.dp),
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = if (bioEnrolled) "Biometric Unlock Active" else "Biometric Quick-Unlock",
+                            fontWeight = FontWeight.SemiBold,
+                            fontSize = 12.sp,
+                            color = Ink.ink,
+                        )
+                        Text(
+                            text = bioStatusMsg ?: if (bioEnrolled) {
+                                "Hardware-backed Keystore unlock for Vault, Autofill & Passkeys."
+                            } else {
+                                "1-tap fingerprint/face unlock for Vault, Autofill & Passkeys."
+                            },
+                            fontSize = 11.sp,
+                            color = Ink.soft,
+                        )
+                    }
+                    TextButton(onClick = {
+                        bioStatusMsg = null
+                        if (bioEnrolled) {
+                            BiometricVaultLock.clear(context)
+                            bioEnrolled = false
+                            bioStatusMsg = "Biometric unlock disabled."
+                        } else {
+                            val mk = VaultSession.exportMasterKeyCopy()
+                            if (mk != null) {
+                                BiometricVaultLock.enroll(
+                                    activity = activity,
+                                    masterKeyCopy = mk,
+                                    onSuccess = {
+                                        bioEnrolled = true
+                                        bioStatusMsg = null
+                                    },
+                                    onError = { msg -> bioStatusMsg = msg },
+                                )
+                            }
+                        }
+                    }) {
+                        Text(
+                            text = if (bioEnrolled) "Disable" else "Enable",
+                            color = if (bioEnrolled) Ink.mid else Ink.accent,
+                            fontWeight = FontWeight.SemiBold,
+                            fontSize = 12.sp,
+                        )
                     }
                 }
             }
@@ -646,6 +731,8 @@ fun VaultTabContent(
 private fun VaultLockedView(
     vaultState: VaultSessionState,
     autofillEnabled: Boolean,
+    bioEnrolled: Boolean,
+    onBiometricUnlock: () -> Unit,
     onEnableAutofill: () -> Unit,
     onUnlock: (String) -> Unit,
     onCreateVault: (String) -> Unit,
@@ -654,6 +741,12 @@ private fun VaultLockedView(
     var confirmPw by remember { mutableStateOf("") }
     var localErr by remember { mutableStateOf<String?>(null) }
     val isCreating = vaultState.profileLoaded && !vaultState.hasProfile
+
+    LaunchedEffect(bioEnrolled, isCreating) {
+        if (bioEnrolled && !isCreating) {
+            onBiometricUnlock()
+        }
+    }
 
     fun submit() {
         localErr = null
@@ -704,6 +797,17 @@ private fun VaultLockedView(
                     fontSize = 12.sp,
                     color = Ink.soft,
                 )
+                if (bioEnrolled && !isCreating) {
+                    OutlinedButton(
+                        onClick = onBiometricUnlock,
+                        enabled = !vaultState.busy,
+                        modifier = Modifier.fillMaxWidth().height(44.dp),
+                        shape = RoundedCornerShape(22.dp),
+                        border = BorderStroke(1.dp, Ink.frame),
+                    ) {
+                        Text("Unlock with Biometrics", color = Ink.ink, fontWeight = FontWeight.Medium)
+                    }
+                }
                 OutlinedTextField(
                     value = pw,
                     onValueChange = {

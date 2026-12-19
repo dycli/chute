@@ -113,4 +113,99 @@ class VaultCryptoTest {
         assertEquals(2, VaultCrypto.matchLoginForPackage("GitHub", "https://github.com", emptyList(), "com.github.android"))
         assertEquals(1, VaultCrypto.matchLoginForPackage("GitHub", "", emptyList(), "com.github.android"))
     }
+
+    @Test
+    fun webAuthnPasskey_createSignAndVerify_nativeAndPrivilegedBrowser() {
+        val challenge1 = VaultCrypto.b64UrlEnc(VaultCrypto.randomBytes(32))
+        val userHandle = VaultCrypto.b64UrlEnc("dylan-42".toByteArray(StandardCharsets.UTF_8))
+
+        val created = VaultCrypto.createPasskeyCredential(
+            origin = "https://github.com",
+            rpId = "github.com",
+            challengeB64Url = challenge1,
+            userName = "ddcleary1",
+            userDisplayName = "Dylan",
+            userHandleB64Url = userHandle,
+        )
+        assertEquals("github.com", created.vaultPayload.getString("rp_id"))
+        val credId = created.vaultPayload.getString("credential_id")
+        val privJwk = created.vaultPayload.getString("private_jwk")
+        val pubSpkiBytes = VaultCrypto.b64Dec(created.vaultPayload.getString("public_spki"))
+        val pubKey = java.security.KeyFactory.getInstance("EC")
+            .generatePublic(java.security.spec.X509EncodedKeySpec(pubSpkiBytes))
+
+        // 1) Native origin assertion (clientDataHash == null)
+        val challenge2 = VaultCrypto.b64UrlEnc(VaultCrypto.randomBytes(32))
+        val assertJson = VaultCrypto.signPasskeyAssertion(
+            origin = "https://github.com",
+            rpId = "github.com",
+            challengeB64Url = challenge2,
+            credentialIdB64Url = credId,
+            privateKeyRaw = privJwk,
+            userHandleB64Url = userHandle,
+        )
+        val assertObj = org.json.JSONObject(assertJson).getJSONObject("response")
+        val authData = VaultCrypto.b64UrlDec(assertObj.getString("authenticatorData"))
+        val clientData = VaultCrypto.b64UrlDec(assertObj.getString("clientDataJSON"))
+        val sig = VaultCrypto.b64UrlDec(assertObj.getString("signature"))
+        val ver = java.security.Signature.getInstance("SHA256withECDSA").apply {
+            initVerify(pubKey)
+            update(authData)
+            update(VaultCrypto.sha256(clientData))
+        }
+        assertTrue("Native WebAuthn assertion must verify under JCA", ver.verify(sig))
+
+        // 2) Privileged browser assertion (browser-supplied clientDataHash != null)
+        val browserClientDataHash = VaultCrypto.sha256("{\"type\":\"webauthn.get\",\"challenge\":\"abc\"}".toByteArray())
+        val browserAssertJson = VaultCrypto.signPasskeyAssertion(
+            origin = "https://github.com",
+            rpId = "github.com",
+            challengeB64Url = "abc",
+            credentialIdB64Url = credId,
+            privateKeyRaw = privJwk,
+            userHandleB64Url = userHandle,
+            clientDataHash = browserClientDataHash,
+        )
+        val bResp = org.json.JSONObject(browserAssertJson).getJSONObject("response")
+        val bVer = java.security.Signature.getInstance("SHA256withECDSA").apply {
+            initVerify(pubKey)
+            update(VaultCrypto.b64UrlDec(bResp.getString("authenticatorData")))
+            update(browserClientDataHash)
+        }
+        assertTrue("Privileged browser WebAuthn assertion must verify against clientDataHash", bVer.verify(VaultCrypto.b64UrlDec(bResp.getString("signature"))))
+
+        // 3) KeePassXC PKCS#8 PEM passkey signing
+        val (pemPubSpki, pemPrivDer) = VaultCrypto.generateP256KeyPair()
+        val pemStr = "-----BEGIN PRIVATE KEY-----\n${VaultCrypto.b64Enc(pemPrivDer)}\n-----END PRIVATE KEY-----"
+        val pemAssert = VaultCrypto.signPasskeyAssertion(
+            origin = "android:apk-key-hash:abc123",
+            rpId = "github.com",
+            challengeB64Url = challenge2,
+            credentialIdB64Url = "kp_cred_1",
+            privateKeyRaw = pemStr,
+            androidPackageName = "com.github.android",
+        )
+        val pResp = org.json.JSONObject(pemAssert).getJSONObject("response")
+        val pemPub = java.security.KeyFactory.getInstance("EC")
+            .generatePublic(java.security.spec.X509EncodedKeySpec(VaultCrypto.b64Dec(pemPubSpki)))
+        val pVer = java.security.Signature.getInstance("SHA256withECDSA").apply {
+            initVerify(pemPub)
+            update(VaultCrypto.b64UrlDec(pResp.getString("authenticatorData")))
+            update(VaultCrypto.sha256(VaultCrypto.b64UrlDec(pResp.getString("clientDataJSON"))))
+        }
+        assertTrue("KeePassXC PKCS#8 PEM passkey must verify", pVer.verify(VaultCrypto.b64UrlDec(pResp.getString("signature"))))
+
+        // 4) Phishing RP ID rejection
+        assertFalse(VaultCrypto.rpIdMatchesOrigin("github.com", "https://github.com.evil.com"))
+        assertFalse(VaultCrypto.rpIdMatchesOrigin("com", "https://github.com"))
+        assertThrows(IllegalArgumentException::class.java) {
+            VaultCrypto.signPasskeyAssertion(
+                origin = "https://github.com.evil.com",
+                rpId = "github.com",
+                challengeB64Url = challenge2,
+                credentialIdB64Url = credId,
+                privateKeyRaw = privJwk,
+            )
+        }
+    }
 }

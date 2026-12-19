@@ -800,6 +800,16 @@ class ChuteViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun unlockVaultWithMasterKey(masterKey: ByteArray) {
+        val cfg = store.getConfig() ?: run {
+            masterKey.fill(0)
+            return
+        }
+        viewModelScope.launch(Dispatchers.IO) {
+            VaultSession.unlockWithMasterKey(cfg, masterKey)
+        }
+    }
+
     fun createVault(password: String) {
         val cfg = store.getConfig() ?: return
         viewModelScope.launch(Dispatchers.IO) {
