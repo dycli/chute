@@ -1,13 +1,13 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <color name="paper">#EFE9DF</color>
-    <color name="lift">#F7F3EC</color>
-    <color name="block">#E5DDD0</color>
-    <color name="hair">#E0D7C9</color>
-    <color name="frame">#CDBFAB</color>
-    <color name="ink">#2A2019</color>
-    <color name="mid">#4D3F32</color>
-    <color name="soft">#5B4D3E</color>
-    <color name="accent">#9C3A1E</color>
-    <color name="active">#2FA76E</color>
+    <color name="paper">#F6F6F4</color>
+    <color name="lift">#FFFFFF</color>
+    <color name="block">#EFEFEA</color>
+    <color name="hair">#E4E3DD</color>
+    <color name="frame">#D1D0C8</color>
+    <color name="ink">#141517</color>
+    <color name="mid">#525660</color>
+    <color name="soft">#7F8490</color>
+    <color name="accent">#B8612C</color>
+    <color name="active">#0D9468</color>
 </resources>

@@ -1034,15 +1034,15 @@ private fun MiniAction(
 private fun PillChip(label: String, selected: Boolean, onClick: () -> Unit) {
     Surface(
         onClick = onClick,
-        color = if (selected) Ink.ink else Ink.lift,
+        color = if (selected) Ink.accentSoft else Ink.lift,
         shape = RoundedCornerShape(20.dp),
-        border = BorderStroke(1.dp, if (selected) Ink.ink else Ink.hair),
+        border = BorderStroke(1.dp, if (selected) Ink.accent else Ink.hair),
     ) {
         Text(
             text = label,
             fontSize = 12.sp,
-            fontWeight = FontWeight.Medium,
-            color = if (selected) Ink.paper else Ink.mid,
+            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+            color = if (selected) Ink.accent else Ink.mid,
             modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
         )
     }
@@ -1383,7 +1383,7 @@ private fun vaultFieldColors() = OutlinedTextFieldDefaults.colors(
     unfocusedTextColor = Ink.ink,
     focusedContainerColor = Ink.paper,
     unfocusedContainerColor = Ink.paper,
-    focusedBorderColor = Ink.ink,
+    focusedBorderColor = Ink.accent,
     unfocusedBorderColor = Ink.frame,
-    cursorColor = Ink.ink,
+    cursorColor = Ink.accent,
 )

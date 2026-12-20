@@ -10,10 +10,22 @@ mod views;
 use backend::{Backend, DecryptedVaultItem, UnlockedVault, Update};
 use chute::vault::{VaultApprovalRecord, VaultItemEnvelope, VaultProfile, VaultSummary};
 use chute::{DriveNode, ItemMeta, SharedSpaceInfo};
-use rune::{AppSpec, Key, KeyEvent, TextEdit, Tx, Waker};
-use std::collections::HashMap;
+use rune::{AppSpec, Image, ImageCache, Key, KeyEvent, TextEdit, Tx, Waker};
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, mpsc};
 use std::time::Duration;
+
+const BRAND_ICON_PNG: &[u8] = include_bytes!("../../assets/icon-64.png");
+const SAMPLE_PREVIEW_PNG: &[u8] = include_bytes!("../../assets/icon-192.png");
+
+#[derive(Clone, Debug)]
+pub struct ImagePreview {
+    pub key: String,
+    pub title: String,
+    pub subtitle: String,
+    pub drop_id: Option<i64>,
+    pub drive_target: Option<(String, String)>,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Tab {
@@ -29,6 +41,13 @@ pub struct Ui {
     pub opaque: bool,
     pub backend: Arc<Backend>,
     rx: mpsc::Receiver<Update>,
+
+    pub image_cache: ImageCache,
+    pub brand_icon: Option<Image>,
+    pub image_thumbs: HashMap<String, Image>,
+    pub image_raw: HashMap<String, (Vec<u8>, String)>,
+    pub image_inflight: HashSet<String>,
+    pub preview: Option<ImagePreview>,
 
     pub drop_input: TextEdit,
     pub drop_search: TextEdit,
@@ -89,12 +108,20 @@ impl Ui {
             .map(|g| g.clone())
             .unwrap_or_else(|_| chute_dir.join("crate"));
         let sync_folders = backend.initial_sync_folders.clone();
+        let image_cache = ImageCache::new(Arc::new(|| {}));
+        let brand_icon = Some(image_cache.load(BRAND_ICON_PNG));
         Self {
             tab: if quick { Tab::Vault } else { Tab::Drop },
             quick_mode: quick,
             opaque,
             backend,
             rx,
+            image_cache,
+            brand_icon,
+            image_thumbs: HashMap::new(),
+            image_raw: HashMap::new(),
+            image_inflight: HashSet::new(),
+            preview: None,
             drop_input: TextEdit::new(""),
             drop_search: TextEdit::new(""),
             drop_items: Vec::new(),
@@ -147,6 +174,90 @@ impl Ui {
                 }
             }
             Err(e) => self.set_error(format!("Copy failed: {e}")),
+        }
+    }
+
+    pub fn drop_image_key(id: i64) -> String {
+        format!("drop:{id}")
+    }
+
+    pub fn drive_image_key(space: &str, path: &str, rev: i64) -> String {
+        format!("drive:{space}:{path}:{rev}")
+    }
+
+    pub fn queue_drop_images(&mut self) {
+        let mut queued = 0usize;
+        for item in &self.drop_items {
+            if queued >= 24 {
+                break;
+            }
+            if !backend::is_image_item(item) || item.size > 16 * 1024 * 1024 {
+                continue;
+            }
+            let key = Self::drop_image_key(item.id);
+            if self.image_thumbs.contains_key(&key) || self.image_inflight.contains(&key) {
+                continue;
+            }
+            self.image_inflight.insert(key.clone());
+            let mime = if item.mime.starts_with("image/") {
+                item.mime.clone()
+            } else {
+                backend::mime_for_path(item.filename.as_deref().unwrap_or("")).to_owned()
+            };
+            self.backend.fetch_drop_image(item.id, mime, key);
+            queued += 1;
+        }
+    }
+
+    pub fn queue_drive_images(&mut self) {
+        let mut queued = 0usize;
+        for node in &self.drive_nodes {
+            if queued >= 24 {
+                break;
+            }
+            if node.deleted_at.is_some()
+                || node.kind == "dir"
+                || !backend::is_image_path(&node.path)
+                || node.size > 16 * 1024 * 1024
+            {
+                continue;
+            }
+            let key = Self::drive_image_key(&self.active_drive_space, &node.path, node.rev);
+            if self.image_thumbs.contains_key(&key) || self.image_inflight.contains(&key) {
+                continue;
+            }
+            self.image_inflight.insert(key.clone());
+            let local_hint = if self.active_drive_space == "sync" {
+                Some(self.sync_dir.join(&node.path))
+            } else {
+                None
+            };
+            self.backend.fetch_drive_image(
+                self.active_drive_space.clone(),
+                node.path.clone(),
+                key,
+                local_hint,
+            );
+            queued += 1;
+        }
+    }
+
+    pub fn open_preview(&mut self, preview: ImagePreview) {
+        self.preview = Some(preview);
+    }
+
+    pub fn close_preview(&mut self) {
+        self.preview = None;
+    }
+
+    pub fn copy_image_by_key(&mut self, key: &str) {
+        if let Some((bytes, mime)) = self.image_raw.get(key) {
+            match backend::copy_image_bytes(bytes, mime) {
+                Ok(()) => self.set_toast("Copied image to clipboard"),
+                Err(e) => self.set_error(format!("Image copy failed: {e}")),
+            }
+        } else {
+            self.set_toast("Image still loading…");
         }
     }
 
@@ -401,6 +512,8 @@ impl Default for Ui {
 }
 
 fn setup(ui: &mut Ui, waker: Waker) {
+    ui.image_cache = ImageCache::new(waker.clone());
+    ui.brand_icon = Some(ui.image_cache.load(BRAND_ICON_PNG));
     ui.backend.set_waker(waker);
     if !rune::tooling::is_headless() {
         ui.backend.fetch_drop(None);
@@ -415,12 +528,18 @@ fn poll(ui: &mut Ui, clock: f64, tx: &mut Tx) -> bool {
     while let Ok(upd) = ui.rx.try_recv() {
         changed = true;
         match upd {
-            Update::DropLoaded(Ok(items)) => ui.drop_items = items,
+            Update::DropLoaded(Ok(items)) => {
+                ui.drop_items = items;
+                ui.queue_drop_images();
+            }
             Update::DropLoaded(Err(e)) => ui.set_error(format!("Drop error: {e}")),
             Update::DriveLoaded { space, prefix, res } => {
                 if space == ui.active_drive_space && prefix == ui.drive_prefix {
                     match res {
-                        Ok(nodes) => ui.drive_nodes = nodes,
+                        Ok(nodes) => {
+                            ui.drive_nodes = nodes;
+                            ui.queue_drive_images();
+                        }
                         Err(e) => ui.set_error(format!("Drive error: {e}")),
                     }
                 }
@@ -491,6 +610,16 @@ fn poll(ui: &mut Ui, clock: f64, tx: &mut Tx) -> bool {
                 }
                 Err(e) => ui.set_error(format!("Rewind error: {e}")),
             },
+            Update::ImageLoaded { key, mime, bytes } => {
+                ui.image_inflight.remove(&key);
+                let img = ui.image_cache.load_mime(bytes.clone(), &mime, 512.0, 2.0);
+                if ui.image_thumbs.len() >= 64 {
+                    ui.image_thumbs.clear();
+                    ui.image_raw.clear();
+                }
+                ui.image_thumbs.insert(key.clone(), img);
+                ui.image_raw.insert(key, (bytes, mime));
+            }
             Update::Toast(m) => ui.set_toast(m),
             Update::Error(e) => ui.set_error(e),
         }
@@ -515,6 +644,19 @@ fn poll(ui: &mut Ui, clock: f64, tx: &mut Tx) -> bool {
 
 fn on_key(s: &mut Ui, k: &KeyEvent, _tx: &mut Tx) -> bool {
     if k.key == Key::Escape {
+        if s.preview.is_some() {
+            s.close_preview();
+            return true;
+        }
+        if s.history_target.is_some() {
+            s.close_history();
+            return true;
+        }
+        if s.rewind_open {
+            s.rewind_open = false;
+            s.rewind_preview = None;
+            return true;
+        }
         if s.banner.is_some() {
             s.banner = None;
             return true;
@@ -692,7 +834,32 @@ fn scene_vault_unlocked(s: &mut Ui) {
 
 fn scene_drop(s: &mut Ui) {
     s.tab = Tab::Drop;
+    if let Some(icon) = &s.brand_icon {
+        let _ = icon.wait();
+    }
+    let sample_img = s.image_cache.load(SAMPLE_PREVIEW_PNG);
+    let _ = sample_img.wait();
+    let img_key = Ui::drop_image_key(3);
+    s.image_thumbs.insert(img_key.clone(), sample_img);
+    s.image_raw.insert(
+        img_key,
+        (SAMPLE_PREVIEW_PNG.to_vec(), "image/png".to_owned()),
+    );
     s.drop_items = vec![
+        ItemMeta {
+            id: 3,
+            kind: "image".into(),
+            mime: "image/png".into(),
+            filename: Some("chute-copper-mark.png".into()),
+            size: SAMPLE_PREVIEW_PNG.len() as u64,
+            sha256: String::new(),
+            source_device: "pixel".into(),
+            target_device: None,
+            created_at: 0,
+            expires_at: None,
+            preview: "chute-copper-mark.png".into(),
+            text: None,
+        },
         ItemMeta {
             id: 1,
             kind: "url".into(),
@@ -718,10 +885,81 @@ fn scene_drop(s: &mut Ui) {
             target_device: None,
             created_at: 0,
             expires_at: None,
-            preview: "nix flake update chute && ship-check host-water".into(),
-            text: Some("nix flake update chute && ship-check host-water".into()),
+            preview: "nix flake update chute; ship-check host-water".into(),
+            text: Some("nix flake update chute; ship-check host-water".into()),
         },
     ];
+}
+
+fn scene_drive(s: &mut Ui) {
+    s.tab = Tab::Sync;
+    s.active_drive_space = "sync".into();
+    if let Some(icon) = &s.brand_icon {
+        let _ = icon.wait();
+    }
+    let sample_img = s.image_cache.load(SAMPLE_PREVIEW_PNG);
+    let _ = sample_img.wait();
+    let img_key = Ui::drive_image_key("sync", "mockups/copper-mark.png", 4);
+    s.image_thumbs.insert(img_key.clone(), sample_img);
+    s.image_raw.insert(
+        img_key,
+        (SAMPLE_PREVIEW_PNG.to_vec(), "image/png".to_owned()),
+    );
+    s.drive_nodes = vec![
+        DriveNode {
+            space: "sync".into(),
+            path: "mockups".into(),
+            kind: "dir".into(),
+            size: 0,
+            sha256: String::new(),
+            chunk_hashes: vec![],
+            mime: String::new(),
+            rev: 1,
+            updated_at: 0,
+            updated_by: "water".into(),
+            deleted_at: None,
+        },
+        DriveNode {
+            space: "sync".into(),
+            path: "mockups/copper-mark.png".into(),
+            kind: "file".into(),
+            size: SAMPLE_PREVIEW_PNG.len() as u64,
+            sha256: "abc123def456".into(),
+            chunk_hashes: vec![],
+            mime: "image/png".into(),
+            rev: 4,
+            updated_at: 0,
+            updated_by: "metal".into(),
+            deleted_at: None,
+        },
+        DriveNode {
+            space: "sync".into(),
+            path: "architecture-notes.md".into(),
+            kind: "file".into(),
+            size: 14820,
+            sha256: "9988776655".into(),
+            chunk_hashes: vec![],
+            mime: "text/markdown".into(),
+            rev: 7,
+            updated_at: 0,
+            updated_by: "water".into(),
+            deleted_at: None,
+        },
+    ];
+}
+
+fn scene_lightbox(s: &mut Ui) {
+    scene_drop(s);
+    s.preview = Some(ImagePreview {
+        key: Ui::drop_image_key(3),
+        title: "chute-copper-mark.png".into(),
+        subtitle: format!(
+            "pixel · {}",
+            backend::format_size(SAMPLE_PREVIEW_PNG.len() as u64)
+        ),
+        drop_id: Some(3),
+        drive_target: None,
+    });
 }
 
 fn scene_quick(s: &mut Ui) {
@@ -743,19 +981,24 @@ fn main() {
     let quick = std::env::args().any(|a| a == "--quick");
     let opaque = std::env::args().any(|a| a == "--opaque");
     let size = if quick {
-        (660.0, 480.0)
+        (680.0, 500.0)
     } else {
-        (920.0, 680.0)
+        (980.0, 700.0)
     };
 
     rune::set_app_id("is.su.chute.Desktop");
     let spec = AppSpec {
-        min_size: Some((520.0, 400.0)),
+        min_size: Some((600.0, 440.0)),
         families: (theme::FONT_SANS, theme::FONT_MONO),
         scenes: &[
             ("drop", scene_drop),
+            ("drive", scene_drive),
+            ("lightbox", scene_lightbox),
             ("vault_locked", |s| {
                 s.tab = Tab::Vault;
+                if let Some(icon) = &s.brand_icon {
+                    let _ = icon.wait();
+                }
             }),
             ("vault_unlocked", scene_vault_unlocked),
             ("quick", scene_quick),

@@ -2,79 +2,115 @@
 <html lang="en">
 <head>
 <meta charset="utf-8" />
-<title>Chute Vault</title>
+<title>Chute</title>
 <style>
   :root {
-    --bg: #0f0f10;
-    --surface: #18181b;
-    --surface2: #222226;
-    --border: #2a2a2f;
-    --fg: #f4f4f5;
-    --muted: #a1a1aa;
-    --accent: #f4f4f5;
-    --accent-fg: #09090b;
+    --bg: #0b0c0e;
+    --surface: #131518;
+    --surface2: #1b1e23;
+    --surface3: #242830;
+    --border: rgba(255, 255, 255, 0.08);
+    --border-strong: rgba(255, 255, 255, 0.14);
+    --fg: #f3f4f6;
+    --fg2: #a1a7b3;
+    --muted: #6e7582;
+    --accent: #d6824b;
+    --accent-hover: #e2925c;
+    --accent-soft: rgba(214, 130, 75, 0.14);
+    --accent-fg: #0b0c0e;
     --warn: #f59e0b;
     --warn-bg: rgba(245, 158, 11, 0.12);
-    --danger: #ef4444;
-    --ok: #22c55e;
+    --danger: #f87171;
+    --danger-soft: rgba(248, 113, 113, 0.12);
+    --ok: #34d399;
+    --ok-soft: rgba(52, 211, 153, 0.12);
+    --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.35);
+    --shadow-md: 0 10px 28px rgba(0, 0, 0, 0.45);
+    --mono: "JetBrains Mono", "SF Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+    --sans: -apple-system, BlinkMacSystemFont, "Inter", "SF Pro Text", "Segoe UI", sans-serif;
   }
   @media (prefers-color-scheme: light) {
     :root {
-      --bg: #fafafa;
+      --bg: #f6f6f4;
       --surface: #ffffff;
-      --surface2: #f4f4f5;
-      --border: #e4e4e7;
-      --fg: #18181b;
-      --muted: #71717a;
-      --accent: #18181b;
+      --surface2: #efefea;
+      --surface3: #e5e5df;
+      --border: #e4e3dd;
+      --border-strong: #d1d0c8;
+      --fg: #141517;
+      --fg2: #525660;
+      --muted: #828792;
+      --accent: #b8612c;
+      --accent-hover: #a35222;
+      --accent-soft: rgba(184, 97, 44, 0.10);
       --accent-fg: #ffffff;
       --warn: #b45309;
-      --warn-bg: rgba(245, 158, 11, 0.12);
+      --warn-bg: rgba(180, 83, 9, 0.09);
       --danger: #dc2626;
-      --ok: #16a34a;
+      --danger-soft: rgba(220, 38, 38, 0.08);
+      --ok: #0d9468;
+      --ok-soft: rgba(13, 148, 104, 0.10);
+      --shadow-sm: 0 1px 2px rgba(20, 21, 23, 0.06);
+      --shadow-md: 0 10px 28px rgba(20, 21, 23, 0.14);
     }
   }
   * { box-sizing: border-box; }
   body {
     margin: 0;
-    width: 360px;
-    min-height: 220px;
-    max-height: 560px;
+    width: 380px;
+    min-height: 240px;
+    max-height: 580px;
     overflow-y: auto;
     background: var(--bg);
     color: var(--fg);
-    font: 13px/1.4 -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", sans-serif;
+    font: 13px/1.45 var(--sans);
+    -webkit-font-smoothing: antialiased;
+    font-variant-numeric: tabular-nums;
   }
+  ::-webkit-scrollbar { width: 6px; height: 6px; }
+  ::-webkit-scrollbar-track { background: transparent; }
+  ::-webkit-scrollbar-thumb { background: var(--border-strong); border-radius: 999px; }
   .hidden { display: none !important; }
+
   header {
     display: flex;
     align-items: center;
     justify-content: space-between;
-    padding: 10px 12px;
+    padding: 11px 14px;
     border-bottom: 1px solid var(--border);
     background: var(--surface);
     position: sticky;
     top: 0;
-    z-index: 5;
+    z-index: 6;
   }
   .brand {
     display: flex;
     align-items: center;
     gap: 8px;
-    font-weight: 600;
-    font-size: 13px;
+    font-weight: 650;
+    font-size: 13.5px;
+    letter-spacing: -0.02em;
+  }
+  .brand-mark {
+    width: 20px;
+    height: 20px;
+    border-radius: 5px;
+    display: block;
+    box-shadow: var(--shadow-sm);
   }
   .dot {
-    width: 8px;
-    height: 8px;
+    width: 7px;
+    height: 7px;
     border-radius: 50%;
     background: var(--muted);
+    flex-shrink: 0;
   }
-  .dot.ok { background: var(--ok); }
-  .dot.warn { background: var(--warn); }
+  .dot.ok { background: var(--ok); box-shadow: 0 0 0 3px var(--ok-soft); }
+  .dot.warn { background: var(--warn); box-shadow: 0 0 0 3px var(--warn-bg); }
   .pill {
-    font-size: 11px;
-    color: var(--muted);
+    font-size: 10.5px;
+    font-weight: 500;
+    color: var(--fg2);
     background: var(--surface2);
     border: 1px solid var(--border);
     border-radius: 999px;
@@ -83,78 +119,147 @@
   .hdr-actions {
     display: flex;
     gap: 4px;
+    align-items: center;
   }
+
   button {
     font: inherit;
     font-size: 12px;
+    font-weight: 500;
     color: var(--fg);
-    background: var(--surface2);
-    border: 1px solid var(--border);
-    border-radius: 6px;
-    padding: 5px 9px;
+    background: var(--surface);
+    border: 1px solid var(--border-strong);
+    border-radius: 7px;
+    padding: 5px 10px;
     cursor: pointer;
-    transition: opacity .12s;
+    transition: background 0.12s ease, border-color 0.12s ease, color 0.12s ease, transform 0.08s ease;
   }
-  button:hover { opacity: 0.88; }
-  button:disabled { opacity: 0.45; cursor: default; }
+  button:hover { background: var(--surface2); border-color: var(--border-strong); }
+  button:active { transform: translateY(0.5px); }
+  button:disabled { opacity: 0.45; cursor: default; transform: none; }
   button.primary {
     background: var(--accent);
     color: var(--accent-fg);
-    border-color: var(--accent);
-    font-weight: 500;
+    border-color: transparent;
+    font-weight: 600;
+    box-shadow: var(--shadow-sm);
   }
+  button.primary:hover { background: var(--accent-hover); }
   button.danger {
     color: var(--danger);
-    border-color: rgba(239, 68, 68, 0.35);
+    border-color: transparent;
     background: transparent;
   }
+  button.danger:hover { background: var(--danger-soft); }
   button.sm {
-    padding: 3px 7px;
-    font-size: 11px;
+    padding: 3.5px 8px;
+    font-size: 11.5px;
+    border-radius: 6px;
   }
   button.icon-btn {
-    padding: 4px 7px;
-    font-size: 11px;
+    padding: 4px 8px;
+    font-size: 11.5px;
+    background: transparent;
+    border-color: transparent;
+    color: var(--fg2);
   }
-  main { padding: 10px 12px 12px; display: flex; flex-direction: column; gap: 10px; }
+  button.icon-btn:hover { background: var(--surface2); color: var(--fg); }
+
+  .tabs {
+    padding: 8px 14px;
+    background: var(--bg);
+    border-bottom: 1px solid var(--border);
+    position: sticky;
+    top: 43px;
+    z-index: 5;
+  }
+  .tabs-track {
+    display: flex;
+    gap: 3px;
+    padding: 3px;
+    background: var(--surface2);
+    border: 1px solid var(--border);
+    border-radius: 9px;
+  }
+  .tab-btn {
+    flex: 1;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 5px;
+    padding: 5px 8px;
+    font-size: 12px;
+    font-weight: 550;
+    color: var(--fg2);
+    background: transparent;
+    border: none;
+    border-radius: 6.5px;
+  }
+  .tab-btn:hover { color: var(--fg); background: transparent; }
+  .tab-btn.active {
+    color: var(--fg);
+    background: var(--surface);
+    box-shadow: var(--shadow-sm);
+  }
+  .tab-count {
+    font-size: 10px;
+    font-weight: 650;
+    padding: 0 5px;
+    min-width: 17px;
+    line-height: 15px;
+    border-radius: 999px;
+    background: var(--accent-soft);
+    color: var(--accent);
+  }
+
+  main { padding: 12px 14px 14px; display: flex; flex-direction: column; gap: 11px; }
+
   input, select {
     width: 100%;
-    padding: 7px 9px;
+    padding: 8px 10px;
     font: inherit;
     font-size: 13px;
     color: var(--fg);
     background: var(--surface);
-    border: 1px solid var(--border);
-    border-radius: 6px;
+    border: 1px solid var(--border-strong);
+    border-radius: 8px;
     outline: none;
+    transition: border-color 0.12s ease, box-shadow 0.12s ease;
   }
-  input:focus { border-color: var(--muted); }
+  input::placeholder { color: var(--muted); }
+  input:focus, select:focus {
+    border-color: var(--accent);
+    box-shadow: 0 0 0 3px var(--accent-soft);
+  }
   label {
     display: block;
     font-size: 11px;
-    color: var(--muted);
+    font-weight: 550;
+    color: var(--fg2);
     margin-bottom: 4px;
   }
   .section-label {
     display: flex;
     align-items: center;
     justify-content: space-between;
-    font-size: 11px;
-    font-weight: 600;
-    letter-spacing: 0.04em;
+    font-size: 10.5px;
+    font-weight: 650;
+    letter-spacing: 0.05em;
     text-transform: uppercase;
     color: var(--muted);
-    margin: 2px 0 4px;
+    margin: 2px 0 6px;
   }
   .card {
     background: var(--surface);
     border: 1px solid var(--border);
-    border-radius: 8px;
-    padding: 9px 10px;
+    border-radius: 10px;
+    padding: 10px 12px;
     display: flex;
     flex-direction: column;
-    gap: 6px;
+    gap: 7px;
+    transition: border-color 0.12s ease;
   }
+  .card:hover { border-color: var(--border-strong); }
   .card.approval {
     border-color: var(--warn);
     background: var(--warn-bg);
@@ -168,82 +273,147 @@
   .item-title {
     font-weight: 600;
     font-size: 13px;
+    letter-spacing: -0.01em;
     white-space: nowrap;
     overflow: hidden;
     text-overflow: ellipsis;
   }
   .item-sub {
-    font-size: 11px;
-    color: var(--muted);
+    font-size: 11.5px;
+    color: var(--fg2);
     white-space: nowrap;
     overflow: hidden;
     text-overflow: ellipsis;
   }
   .badge {
-    font-size: 10px;
-    padding: 1px 6px;
-    border-radius: 4px;
+    font-family: var(--mono);
+    font-size: 9.5px;
+    font-weight: 600;
+    padding: 2px 6px;
+    border-radius: 5px;
     background: var(--surface2);
     border: 1px solid var(--border);
-    color: var(--muted);
+    color: var(--fg2);
     text-transform: uppercase;
-    letter-spacing: 0.03em;
+    letter-spacing: 0.04em;
     flex-shrink: 0;
   }
   .row { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; }
   .totp-btn {
-    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-family: var(--mono);
+    font-weight: 600;
     letter-spacing: 0.04em;
+    color: var(--accent);
+    background: var(--accent-soft);
+    border-color: transparent;
   }
+  .totp-btn:hover { background: var(--accent-soft); filter: brightness(1.08); }
   .empty {
     text-align: center;
     color: var(--muted);
     font-size: 12px;
-    padding: 12px 6px;
-    border: 1px dashed var(--border);
-    border-radius: 8px;
+    padding: 18px 10px;
+    border: 1px dashed var(--border-strong);
+    border-radius: 10px;
+    background: var(--surface);
   }
   .err { color: var(--danger); font-size: 12px; }
-  .hint { color: var(--muted); font-size: 11px; }
+  .hint { color: var(--muted); font-size: 11.5px; line-height: 1.4; }
   .footer {
     display: flex;
     justify-content: space-between;
+    align-items: center;
     gap: 6px;
-    padding-top: 8px;
+    padding-top: 10px;
+    margin-top: 2px;
     border-top: 1px solid var(--border);
   }
   .toast {
     position: fixed;
-    left: 12px;
-    right: 12px;
-    bottom: 10px;
-    background: var(--accent);
-    color: var(--accent-fg);
-    padding: 7px 10px;
-    border-radius: 7px;
+    left: 14px;
+    right: 14px;
+    bottom: 12px;
+    background: var(--fg);
+    color: var(--bg);
+    padding: 8px 12px;
+    border-radius: 9px;
     font-size: 12px;
-    font-weight: 500;
+    font-weight: 550;
     text-align: center;
-    box-shadow: 0 6px 20px rgba(0,0,0,0.35);
+    box-shadow: var(--shadow-md);
     z-index: 20;
   }
-  .list { display: flex; flex-direction: column; gap: 6px; }
+  .list { display: flex; flex-direction: column; gap: 7px; }
+  .drop-preview {
+    font-size: 12.5px;
+    color: var(--fg);
+    word-break: break-word;
+    line-height: 1.42;
+    display: -webkit-box;
+    -webkit-line-clamp: 3;
+    -webkit-box-orient: vertical;
+    overflow: hidden;
+  }
+  .thumb-img {
+    width: 100%;
+    max-height: 156px;
+    object-fit: cover;
+    border-radius: 8px;
+    background: var(--bg);
+    border: 1px solid var(--border);
+    cursor: pointer;
+    transition: opacity 0.14s ease;
+  }
+  .thumb-img:hover { opacity: 0.92; }
+  .space-pills {
+    display: inline-flex;
+    gap: 3px;
+    padding: 3px;
+    background: var(--surface2);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    align-items: center;
+  }
+  .space-pill {
+    padding: 3.5px 10px;
+    font-size: 11.5px;
+    font-weight: 550;
+    border: none;
+    background: transparent;
+    color: var(--fg2);
+    border-radius: 6px;
+  }
+  .space-pill:hover { color: var(--fg); background: transparent; }
+  .space-pill.active {
+    background: var(--surface);
+    color: var(--fg);
+    box-shadow: var(--shadow-sm);
+  }
 </style>
 </head>
 <body>
   <header>
     <div class="brand">
+      <img src="icons/icon48.png" alt="" class="brand-mark" />
+      <span>Chute</span>
       <span id="statusDot" class="dot"></span>
-      <span>Chute Vault</span>
       <span id="userPill" class="pill hidden"></span>
     </div>
     <div class="hdr-actions">
-      <button id="updateBtn" class="icon-btn hidden" style="color:var(--warn);border-color:var(--warn);" title="Newer Chute Vault extension available">Update</button>
-      <button id="refreshBtn" class="icon-btn hidden" title="Refresh Vault">Sync</button>
+      <button id="updateBtn" class="icon-btn hidden" style="color:var(--warn);" title="Newer Chute extension available">Update</button>
+      <button id="refreshBtn" class="icon-btn hidden" title="Refresh">Sync</button>
       <button id="lockBtn" class="icon-btn hidden" title="Lock Vault">Lock</button>
       <button id="settingsBtn" class="icon-btn" title="Settings">Setup</button>
     </div>
   </header>
+
+  <nav id="tabBar" class="tabs hidden">
+    <div class="tabs-track">
+      <button type="button" class="tab-btn active" data-tab="vault">Vault</button>
+      <button type="button" class="tab-btn" data-tab="drop">Drop <span id="dropCount" class="tab-count hidden"></span></button>
+      <button type="button" class="tab-btn" data-tab="drive">Drive</button>
+    </div>
+  </nav>
 
   <main>
     <!-- Live JIT Agent Secret Approvals -->
@@ -361,6 +531,43 @@
         <button id="genPwBtn" class="sm">Gen Password</button>
         <button id="toggleAllBtn" class="sm">All Items</button>
         <button id="openWebBtn" class="sm">Open Chute</button>
+      </div>
+    </div>
+
+    <!-- Drop View (works even when Vault is locked) -->
+    <div id="dropView" class="hidden" style="display:flex;flex-direction:column;gap:8px">
+      <form id="dropComposer" class="row" style="flex-wrap:nowrap">
+        <input id="dropInput" type="text" placeholder="Drop text or URL to your devices…" style="flex:1" />
+        <button type="submit" id="dropSendBtn" class="primary sm">Drop</button>
+        <button type="button" id="dropFileBtn" class="sm" title="Drop a file">File</button>
+        <input id="dropFileInput" type="file" class="hidden" />
+      </form>
+      <div class="section-label">
+        <span>Recent Drops</span>
+        <button type="button" id="dropRefreshBtn" class="sm">Refresh</button>
+      </div>
+      <div id="dropList" class="list"></div>
+      <div class="footer">
+        <button type="button" id="dropCurUrlBtn" class="sm">Drop This Tab URL</button>
+        <button type="button" id="dropOpenWebBtn" class="sm">Open Chute</button>
+      </div>
+    </div>
+
+    <!-- Drive View (Sync & Crate, works even when Vault is locked) -->
+    <div id="driveView" class="hidden" style="display:flex;flex-direction:column;gap:8px">
+      <div class="row" style="justify-content:space-between;flex-wrap:nowrap">
+        <div class="space-pills">
+          <button type="button" class="space-pill active" data-space="sync">Sync</button>
+          <button type="button" class="space-pill" data-space="crate">Crate</button>
+        </div>
+        <button type="button" id="driveUploadBtn" class="primary sm">+ Upload</button>
+        <input id="driveFileInput" type="file" class="hidden" />
+      </div>
+      <input id="driveSearch" type="search" placeholder="Search files in Sync / Crate…" />
+      <div id="driveList" class="list"></div>
+      <div class="footer">
+        <span id="driveSummary" class="hint"></span>
+        <button type="button" id="driveOpenWebBtn" class="sm">Open Chute</button>
       </div>
     </div>
   </main>

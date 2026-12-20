@@ -185,58 +185,61 @@
     host.style.cssText = 'position:fixed;inset:0;pointer-events:none;z-index:2147483647;';
     uiShadow = host.attachShadow({ mode: 'open' });
     uiShadow.innerHTML = `<style>
-      :host { all: initial; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; }
+      :host { all: initial; font-family: -apple-system, BlinkMacSystemFont, "Inter", "SF Pro Text", "Segoe UI", Roboto, sans-serif; -webkit-font-smoothing: antialiased; }
       * { box-sizing: border-box; }
       .toast {
         position: fixed; right: 16px; bottom: 16px; pointer-events: none;
-        background: #141418; color: #f5f5f7; border: 1px solid #2e2e36;
-        border-radius: 999px; padding: 8px 14px; font-size: 12.5px; font-weight: 500;
-        box-shadow: 0 10px 28px rgba(0,0,0,0.4);
+        background: rgba(19, 21, 24, 0.94); color: #f3f4f6; border: 1px solid rgba(255,255,255,0.12);
+        backdrop-filter: blur(16px); -webkit-backdrop-filter: blur(16px);
+        border-radius: 999px; padding: 8px 15px; font-size: 12.5px; font-weight: 550;
+        box-shadow: 0 12px 32px rgba(0,0,0,0.45);
       }
       .dropdown {
-        position: fixed; pointer-events: auto; min-width: 240px; max-width: 340px;
-        background: #141418; color: #f5f5f7; border: 1px solid #2e2e38;
-        border-radius: 10px; padding: 5px; box-shadow: 0 14px 36px rgba(0,0,0,0.48);
+        position: fixed; pointer-events: auto; min-width: 248px; max-width: 348px;
+        background: rgba(19, 21, 24, 0.96); color: #f3f4f6; border: 1px solid rgba(255,255,255,0.11);
+        backdrop-filter: blur(18px); -webkit-backdrop-filter: blur(18px);
+        border-radius: 11px; padding: 5px; box-shadow: 0 16px 40px rgba(0,0,0,0.52);
         font-size: 13px;
       }
       .dd-head {
         display: flex; align-items: center; justify-content: space-between;
-        padding: 4px 8px 6px; font-size: 11px; color: #9a9aa6; font-weight: 600;
-        letter-spacing: 0.02em; text-transform: uppercase;
+        padding: 5px 9px 6px; font-size: 10.5px; color: #8c93a0; font-weight: 650;
+        letter-spacing: 0.05em; text-transform: uppercase;
       }
       .dd-row {
         display: flex; align-items: center; justify-content: space-between; gap: 8px;
         width: 100%; text-align: left; background: transparent; border: none;
-        color: #f5f5f7; padding: 7px 9px; border-radius: 7px; cursor: pointer;
-        font: inherit;
+        color: #f3f4f6; padding: 7.5px 9px; border-radius: 8px; cursor: pointer;
+        font: inherit; transition: background 0.1s ease;
       }
-      .dd-row:hover { background: #23232c; }
+      .dd-row:hover { background: rgba(255,255,255,0.07); }
       .dd-main { min-width: 0; flex: 1; }
-      .dd-title { font-weight: 600; font-size: 12.5px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-      .dd-sub { font-size: 11.5px; color: #9a9aa6; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+      .dd-title { font-weight: 600; font-size: 12.5px; letter-spacing: -0.01em; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+      .dd-sub { font-size: 11.5px; color: #959ba8; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
       .pill {
-        font-size: 10.5px; font-weight: 600; padding: 2px 6px; border-radius: 999px;
-        background: #23232c; color: #d8a273; border: 1px solid #3c322b; white-space: nowrap;
+        font-size: 10px; font-weight: 650; padding: 2px 7px; border-radius: 999px;
+        background: rgba(214, 130, 75, 0.14); color: #e2925c; border: 1px solid rgba(214, 130, 75, 0.28); white-space: nowrap;
       }
-      .pill.otp { color: #7ee2a8; border-color: #244a34; background: #14261c; font-family: ui-monospace, monospace; }
+      .pill.otp { color: #34d399; border-color: rgba(52, 211, 153, 0.28); background: rgba(52, 211, 153, 0.12); font-family: "JetBrains Mono", ui-monospace, monospace; font-variant-numeric: tabular-nums; }
       .bar {
         position: fixed; top: 14px; right: 14px; pointer-events: auto;
-        width: 340px; max-width: calc(100vw - 28px);
-        background: #141418; color: #f5f5f7; border: 1px solid #2e2e38;
-        border-radius: 12px; padding: 12px 14px; box-shadow: 0 16px 40px rgba(0,0,0,0.52);
+        width: 348px; max-width: calc(100vw - 28px);
+        background: rgba(19, 21, 24, 0.96); color: #f3f4f6; border: 1px solid rgba(255,255,255,0.12);
+        backdrop-filter: blur(18px); -webkit-backdrop-filter: blur(18px);
+        border-radius: 12px; padding: 13px 15px; box-shadow: 0 18px 44px rgba(0,0,0,0.55);
         font-size: 13px; display: flex; flex-direction: column; gap: 9px;
       }
-      .bar-title { font-weight: 650; font-size: 13.5px; color: #fff; }
-      .bar-sub { font-size: 12px; color: #a3a3b0; word-break: break-word; }
+      .bar-title { font-weight: 650; font-size: 13.5px; letter-spacing: -0.01em; color: #f3f4f6; }
+      .bar-sub { font-size: 12px; color: #9fa5b2; word-break: break-word; }
       .bar-actions { display: flex; gap: 7px; justify-content: flex-end; flex-wrap: wrap; }
       .btn {
-        border: 1px solid #343440; background: #1e1e26; color: #e8e8ee;
-        border-radius: 8px; padding: 6px 11px; font-size: 12px; font-weight: 600;
-        cursor: pointer; font-family: inherit;
+        border: 1px solid rgba(255,255,255,0.13); background: rgba(255,255,255,0.05); color: #f3f4f6;
+        border-radius: 8px; padding: 6px 11px; font-size: 12px; font-weight: 550;
+        cursor: pointer; font-family: inherit; transition: background 0.12s ease;
       }
-      .btn:hover { background: #2a2a36; }
-      .btn.primary { background: #c97744; border-color: #c97744; color: #111; }
-      .btn.primary:hover { background: #d98754; }
+      .btn:hover { background: rgba(255,255,255,0.10); }
+      .btn.primary { background: #d6824b; border-color: transparent; color: #0b0c0e; font-weight: 650; }
+      .btn.primary:hover { background: #e2925c; }
     </style><div id="root"></div>`;
     (document.body || document.documentElement).appendChild(host);
     return uiShadow;
@@ -787,6 +790,36 @@
         navigator.clipboard?.writeText(msg.password).catch(() => {});
         showMiniToast('Copied generated password');
       }
+      reply = { ok: true };
+    } else if (msg.type === 'CHUTE_INSERT_TEXT') {
+      const text = String(msg.text || '');
+      const active = document.activeElement;
+      let inserted = false;
+      if (active && (active.tagName === 'INPUT' || active.tagName === 'TEXTAREA') && isVisible(active) && !active.readOnly && !active.disabled) {
+        const start = typeof active.selectionStart === 'number' ? active.selectionStart : active.value.length;
+        const end = typeof active.selectionEnd === 'number' ? active.selectionEnd : active.value.length;
+        const nextVal = active.value.slice(0, start) + text + active.value.slice(end);
+        inserted = setReactSafeValue(active, nextVal);
+        try { active.setSelectionRange(start + text.length, start + text.length); } catch (_) {}
+      } else if (active && active.isContentEditable) {
+        try {
+          inserted = document.execCommand('insertText', false, text);
+        } catch (_) {}
+      }
+      if (inserted) {
+        showMiniToast(msg.toast || 'Pasted from Chute Drop');
+      } else {
+        navigator.clipboard?.writeText(text).catch(() => {});
+        showMiniToast(msg.fallbackToast || 'Copied from Chute Drop');
+      }
+      reply = { ok: true, inserted };
+    } else if (msg.type === 'CHUTE_COPY_AND_TOAST') {
+      const text = String(msg.text || '');
+      navigator.clipboard?.writeText(text).catch(() => {});
+      if (msg.toast) showMiniToast(msg.toast);
+      reply = { ok: true };
+    } else if (msg.type === 'CHUTE_TOAST') {
+      if (msg.toast) showMiniToast(msg.toast);
       reply = { ok: true };
     } else if (msg.type === 'CHUTE_PROBE_PAGE') {
       const login = findLoginFields();

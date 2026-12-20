@@ -419,8 +419,10 @@ private fun SetupScreen(
             ) {
                 Text(
                     text = "Chute",
-                    fontFamily = Faces.serif,
-                    fontSize = 28.sp,
+                    fontFamily = Faces.sans,
+                    fontSize = 26.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    letterSpacing = (-0.5).sp,
                     color = Ink.ink,
                 )
 
@@ -524,10 +526,10 @@ private fun SetupScreen(
                     modifier = Modifier
                         .fillMaxWidth()
                         .height(48.dp),
-                    shape = RoundedCornerShape(24.dp),
+                    shape = RoundedCornerShape(12.dp),
                     colors = ButtonDefaults.buttonColors(
-                        containerColor = Ink.ink,
-                        contentColor = Ink.paper,
+                        containerColor = Ink.accent,
+                        contentColor = if (Ink.dark) Ink.paper else Color.White,
                         disabledContainerColor = Ink.frame,
                         disabledContentColor = Ink.paper,
                     ),
@@ -639,18 +641,26 @@ private fun ConnectedScreen(
                                 .clickable { onSelectTab(tab) }
                                 .padding(vertical = 6.dp),
                             horizontalAlignment = Alignment.CenterHorizontally,
-                            verticalArrangement = Arrangement.spacedBy(2.dp),
+                            verticalArrangement = Arrangement.spacedBy(3.dp),
                         ) {
-                            Icon(
-                                imageVector = icon,
-                                contentDescription = tab.label,
-                                tint = if (selected) Ink.ink else Ink.soft,
-                                modifier = Modifier.size(20.dp),
-                            )
+                            Box(
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(999.dp))
+                                    .background(if (selected) Ink.accentSoft else Color.Transparent)
+                                    .padding(horizontal = 14.dp, vertical = 3.dp),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Icon(
+                                    imageVector = icon,
+                                    contentDescription = tab.label,
+                                    tint = if (selected) Ink.accent else Ink.soft,
+                                    modifier = Modifier.size(19.dp),
+                                )
+                            }
                             Text(
                                 text = tab.label,
                                 fontSize = 11.sp,
-                                fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+                                fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
                                 color = if (selected) Ink.ink else Ink.soft,
                             )
                         }
@@ -674,8 +684,10 @@ private fun ConnectedScreen(
                 ) {
                     Text(
                         text = "Chute",
-                        fontFamily = Faces.serif,
-                        fontSize = 20.sp,
+                        fontFamily = Faces.sans,
+                        fontSize = 19.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        letterSpacing = (-0.4).sp,
                         color = Ink.ink,
                     )
                     Spacer(Modifier.width(10.dp))

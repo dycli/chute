@@ -175,6 +175,11 @@ pub enum Update {
         res: Result<(Vec<chute::DriveSnapshot>, Vec<chute::TimelinePoint>), String>,
     },
     RewindPreview(Result<chute::RewindResult, String>),
+    ImageLoaded {
+        key: String,
+        mime: String,
+        bytes: Vec<u8>,
+    },
     Toast(String),
     Error(String),
 }
@@ -416,6 +421,92 @@ impl Backend {
             }
             if let Some(w) = waker {
                 w();
+            }
+        });
+    }
+
+    pub fn download_drop_file(&self, id: i64, filename: String) {
+        let client = self.client.clone();
+        let target_dir = self
+            .downloads_dir
+            .read()
+            .map(|g| g.clone())
+            .unwrap_or_else(|_| PathBuf::from("chute/drop"));
+        let tx = self.tx.clone();
+        let waker = self.waker.read().ok().and_then(|g| g.clone());
+        self.rt.spawn(async move {
+            let _ = std::fs::create_dir_all(&target_dir);
+            let safe = filename
+                .rsplit(['/', '\\'])
+                .next()
+                .filter(|s| !s.is_empty())
+                .unwrap_or("chute-item");
+            let dest = target_dir.join(safe);
+            match client.download_to_file(id, &dest).await {
+                Ok(_) => {
+                    let _ = tx.send(Update::Toast(format!("Saved to {}", dest.display())));
+                }
+                Err(e) => {
+                    let _ = tx.send(Update::Error(format!("Save failed: {e}")));
+                }
+            }
+            if let Some(w) = waker {
+                w();
+            }
+        });
+    }
+
+    pub fn fetch_drop_image(&self, id: i64, mime: String, key: String) {
+        let client = self.client.clone();
+        let tx = self.tx.clone();
+        let waker = self.waker.read().ok().and_then(|g| g.clone());
+        self.rt.spawn(async move {
+            if let Ok(bytes) = client.download_bytes(id).await
+                && !bytes.is_empty()
+                && bytes.len() <= 16 * 1024 * 1024
+            {
+                let _ = tx.send(Update::ImageLoaded { key, mime, bytes });
+                if let Some(w) = waker {
+                    w();
+                }
+            }
+        });
+    }
+
+    pub fn fetch_drive_image(
+        &self,
+        space_key: String,
+        remote_path: String,
+        key: String,
+        local_hint: Option<PathBuf>,
+    ) {
+        let client = self.client.clone();
+        let tx = self.tx.clone();
+        let waker = self.waker.read().ok().and_then(|g| g.clone());
+        let mime = mime_for_path(&remote_path).to_owned();
+        self.rt.spawn(async move {
+            let max_bytes = 16 * 1024 * 1024;
+            if let Some(local_path) = local_hint
+                && let Ok(meta) = std::fs::metadata(&local_path)
+                && meta.len() > 0
+                && meta.len() <= max_bytes as u64
+                && let Ok(bytes) = std::fs::read(&local_path)
+            {
+                let _ = tx.send(Update::ImageLoaded { key, mime, bytes });
+                if let Some(w) = waker {
+                    w();
+                }
+                return;
+            }
+            let space = Space::parse(&space_key).unwrap_or(Space::Sync);
+            if let Ok(bytes) = client.drive_download_bytes(space, &remote_path).await
+                && !bytes.is_empty()
+                && bytes.len() <= max_bytes
+            {
+                let _ = tx.send(Update::ImageLoaded { key, mime, bytes });
+                if let Some(w) = waker {
+                    w();
+                }
             }
         });
     }
@@ -1286,4 +1377,92 @@ pub fn count_local_sync_files(dir: &Path) -> usize {
     rd.flatten()
         .filter(|e| !e.file_name().to_string_lossy().starts_with('.'))
         .count()
+}
+
+pub fn is_image_path(path: &str) -> bool {
+    let ext = path
+        .rsplit('.')
+        .next()
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    matches!(
+        ext.as_str(),
+        "png" | "jpg" | "jpeg" | "webp" | "gif" | "bmp" | "ico" | "svg" | "avif"
+    )
+}
+
+pub fn is_image_item(item: &ItemMeta) -> bool {
+    item.kind == "image"
+        || item.mime.to_ascii_lowercase().starts_with("image/")
+        || item.filename.as_deref().is_some_and(is_image_path)
+}
+
+pub fn mime_for_path(path: &str) -> &'static str {
+    let ext = path
+        .rsplit('.')
+        .next()
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    match ext.as_str() {
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "webp" => "image/webp",
+        "gif" => "image/gif",
+        "bmp" => "image/bmp",
+        "ico" => "image/x-icon",
+        "svg" => "image/svg+xml",
+        "avif" => "image/avif",
+        _ => "application/octet-stream",
+    }
+}
+
+pub fn copy_image_bytes(bytes: &[u8], mime: &str) -> Result<()> {
+    use std::io::Write;
+    #[cfg(not(target_os = "macos"))]
+    {
+        let mime_type = if mime.starts_with("image/") {
+            mime
+        } else {
+            "image/png"
+        };
+        if let Ok(mut child) = Command::new("wl-copy")
+            .args(["--type", mime_type])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+        {
+            if let Some(mut stdin) = child.stdin.take() {
+                let _ = stdin.write_all(bytes);
+            }
+            let _ = child.wait();
+            return Ok(());
+        }
+        if let Ok(mut child) = Command::new("xclip")
+            .args(["-selection", "clipboard", "-t", mime_type])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+        {
+            if let Some(mut stdin) = child.stdin.take() {
+                let _ = stdin.write_all(bytes);
+            }
+            let _ = child.wait();
+            return Ok(());
+        }
+        bail!("no image clipboard utility found (wl-copy / xclip)")
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let tmp = std::env::temp_dir().join("chute-clipboard-img");
+        std::fs::write(&tmp, bytes)?;
+        let script = format!(
+            "set the clipboard to (read (POSIX file \"{}\") as «class PNGf»)",
+            tmp.display()
+        );
+        let _ = Command::new("osascript").args(["-e", &script]).status();
+        let _ = std::fs::remove_file(&tmp);
+        Ok(())
+    }
 }

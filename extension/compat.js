@@ -56,6 +56,7 @@
     hasLocalStorage,
     hasAlarms: Boolean(raw.alarms && typeof raw.alarms.create === 'function'),
     hasCommands: Boolean(raw.commands && raw.commands.onCommand && typeof raw.commands.onCommand.addListener === 'function'),
+    hasContextMenus: Boolean(raw.contextMenus && typeof raw.contextMenus.create === 'function'),
     action: actionApi,
 
     storageLocalGet(defaults) {

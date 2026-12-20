@@ -1,15 +1,16 @@
 {
   "manifest_version": 3,
-  "name": "Chute Vault",
-  "version": "0.3.3",
+  "name": "Chute",
+  "version": "0.3.4",
   "update_url": "https://chute.su.is/extension/update.xml",
-  "description": "Zero-knowledge autofill for passwords, 2FA, credit cards, API keys, passkeys, and JIT AI agent approvals powered by Chute.",
+  "description": "Chute Drop, Sync/Crate Drive, and zero-knowledge Vault autofill (passwords, 2FA, cards, passkeys, JIT agent approvals) with right-click menu.",
   "permissions": [
     "storage",
     "activeTab",
     "clipboardWrite",
     "alarms",
-    "nativeMessaging"
+    "nativeMessaging",
+    "contextMenus"
   ],
   "host_permissions": [
     "https://chute.su.is/*",
@@ -27,7 +28,7 @@
   },
   "action": {
     "default_popup": "popup.html",
-    "default_title": "Chute Vault",
+    "default_title": "Chute",
     "default_icon": {
       "16": "icons/icon16.png",
       "48": "icons/icon48.png",

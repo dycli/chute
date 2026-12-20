@@ -30,35 +30,42 @@ data class Paper(
     val mid: Color,
     val soft: Color,
     val accent: Color,
+    val accentSoft: Color,
     val active: Color,
+    val danger: Color,
     val dark: Boolean,
 )
 
+// Unified Chute "Obsidian & Paper + Warm Copper" design system (matches Desktop, Web, Extension)
 private val Day = Paper(
-    paper = Color(0xFFEFE9DF),
-    lift = Color(0xFFF7F3EC),
-    block = Color(0xFFE5DDD0),
-    hair = Color(0xFFE0D7C9),
-    frame = Color(0xFFCDBFAB),
-    ink = Color(0xFF2A2019),
-    mid = Color(0xFF4D3F32),
-    soft = Color(0xFF5B4D3E),
-    accent = Color(0xFF9C3A1E),
-    active = Color(0xFF2FA76E),
+    paper = Color(0xFFF6F6F4),
+    lift = Color(0xFFFFFFFF),
+    block = Color(0xFFEFEFEA),
+    hair = Color(0xFFE4E3DD),
+    frame = Color(0xFFD1D0C8),
+    ink = Color(0xFF141517),
+    mid = Color(0xFF525660),
+    soft = Color(0xFF7F8490),
+    accent = Color(0xFFB8612C),
+    accentSoft = Color(0x1AB8612C),
+    active = Color(0xFF0D9468),
+    danger = Color(0xFFDC2626),
     dark = false,
 )
 
 private val Night = Paper(
-    paper = Color(0xFF171411),
-    lift = Color(0xFF24201C),
-    block = Color(0xFF2E2924),
-    hair = Color(0xFF38322B),
-    frame = Color(0xFF564C41),
-    ink = Color(0xFFEBE3D5),
-    mid = Color(0xFFB0A390),
-    soft = Color(0xFF9D9182),
-    accent = Color(0xFFE08A62),
-    active = Color(0xFF2FA76E),
+    paper = Color(0xFF0B0C0E),
+    lift = Color(0xFF131518),
+    block = Color(0xFF1B1E23),
+    hair = Color(0xFF23262D),
+    frame = Color(0xFF323741),
+    ink = Color(0xFFF3F4F6),
+    mid = Color(0xFFA1A7B3),
+    soft = Color(0xFF6E7582),
+    accent = Color(0xFFD6824B),
+    accentSoft = Color(0x24D6824B),
+    active = Color(0xFF34D399),
+    danger = Color(0xFFF87171),
     dark = true,
 )
 
@@ -68,14 +75,15 @@ val Ink: Paper
     @Composable get() = LocalPaper.current
 
 object Faces {
-    val serif = FontFamily.Serif
+    // Sleek modern sans across all headings (matches Tern / Dropbox / Chute Desktop & Web)
+    val serif = FontFamily.SansSerif
     val sans = FontFamily.SansSerif
     val mono = FontFamily.Monospace
 }
 
 private fun paperColorScheme(p: Paper) = (if (p.dark) darkColorScheme() else lightColorScheme()).copy(
-    primary = p.ink,
-    onPrimary = p.paper,
+    primary = p.accent,
+    onPrimary = if (p.dark) p.paper else Color.White,
     secondary = p.mid,
     onSecondary = p.paper,
     background = p.paper,
@@ -91,30 +99,33 @@ private fun paperColorScheme(p: Paper) = (if (p.dark) darkColorScheme() else lig
     surfaceContainerHighest = p.block,
     outline = p.frame,
     outlineVariant = p.hair,
-    error = p.accent,
-    onError = p.paper,
+    error = p.danger,
+    onError = Color.White,
     inverseSurface = p.ink,
     inverseOnSurface = p.paper,
 )
 
 private val ChuteTypography = Typography(
     headlineMedium = TextStyle(
-        fontFamily = Faces.serif,
-        fontSize = 28.sp,
-        lineHeight = 34.sp,
-        fontWeight = FontWeight.Normal,
+        fontFamily = Faces.sans,
+        fontSize = 24.sp,
+        lineHeight = 30.sp,
+        fontWeight = FontWeight.SemiBold,
+        letterSpacing = (-0.5).sp,
     ),
     titleLarge = TextStyle(
-        fontFamily = Faces.serif,
-        fontSize = 20.sp,
-        lineHeight = 26.sp,
-        fontWeight = FontWeight.Normal,
+        fontFamily = Faces.sans,
+        fontSize = 19.sp,
+        lineHeight = 25.sp,
+        fontWeight = FontWeight.SemiBold,
+        letterSpacing = (-0.3).sp,
     ),
     titleMedium = TextStyle(
         fontFamily = Faces.sans,
         fontSize = 15.sp,
         lineHeight = 20.sp,
-        fontWeight = FontWeight.Medium,
+        fontWeight = FontWeight.SemiBold,
+        letterSpacing = (-0.15).sp,
     ),
     bodyLarge = TextStyle(
         fontFamily = Faces.sans,
@@ -125,7 +136,7 @@ private val ChuteTypography = Typography(
     bodyMedium = TextStyle(
         fontFamily = Faces.sans,
         fontSize = 14.sp,
-        lineHeight = 19.sp,
+        lineHeight = 20.sp,
         fontWeight = FontWeight.Normal,
     ),
     bodySmall = TextStyle(
@@ -139,7 +150,7 @@ private val ChuteTypography = Typography(
         fontSize = 12.sp,
         lineHeight = 16.sp,
         fontWeight = FontWeight.SemiBold,
-        letterSpacing = 0.6.sp,
+        letterSpacing = 0.4.sp,
     ),
     labelSmall = TextStyle(
         fontFamily = Faces.mono,

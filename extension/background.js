@@ -522,6 +522,301 @@
     return resp || { filled: false };
   }
 
+  // ---- Drop & Drive API helpers ----
+  async function dropList(limit = 30, query = '') {
+    const qs = new URLSearchParams({ limit: String(limit) });
+    if (query) qs.set('q', query);
+    const res = await apiFetch('/api/items?' + qs.toString());
+    if (!res.ok) throw new Error(`Drop list failed (HTTP ${res.status})`);
+    const data = await res.json();
+    return data.items || [];
+  }
+
+  async function dropGetText(id) {
+    const metaRes = await apiFetch(`/api/items/${encodeURIComponent(id)}`);
+    if (!metaRes.ok) throw new Error(`Failed to fetch Drop item (HTTP ${metaRes.status})`);
+    const meta = await metaRes.json();
+    if (typeof meta.text === 'string' && meta.text.length > 0) {
+      return { text: meta.text, meta };
+    }
+    const contentRes = await apiFetch(`/api/items/${encodeURIComponent(id)}/content`);
+    if (!contentRes.ok) throw new Error(`Failed to fetch Drop content (HTTP ${contentRes.status})`);
+    const text = await contentRes.text();
+    return { text, meta };
+  }
+
+  async function dropSendText(text) {
+    const { deviceName } = await getSettings();
+    const res = await apiFetch('/api/items', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        text: String(text || ''),
+        source_device: deviceName,
+      }),
+    });
+    if (!res.ok) throw new Error(`Drop send failed (HTTP ${res.status})`);
+    return res.json();
+  }
+
+  async function dropSendBytes(bytes, filename, mime) {
+    const { deviceName } = await getSettings();
+    const headers = {
+      'Content-Type': mime || 'application/octet-stream',
+      'X-Chute-Device': deviceName,
+    };
+    if (filename) headers['X-Chute-Filename'] = filename;
+    const res = await apiFetch('/api/items', {
+      method: 'POST',
+      headers,
+      body: bytes,
+    });
+    if (!res.ok) throw new Error(`Drop upload failed (HTTP ${res.status})`);
+    return res.json();
+  }
+
+  async function dropDelete(id) {
+    const res = await apiFetch(`/api/items/${encodeURIComponent(id)}`, { method: 'DELETE' });
+    if (!res.ok && res.status !== 204) throw new Error(`Delete failed (HTTP ${res.status})`);
+    return true;
+  }
+
+  async function driveList(space = 'sync', query = '') {
+    const qs = new URLSearchParams({ recursive: 'true' });
+    if (query) qs.set('q', query);
+    const res = await apiFetch(`/api/drive/${encodeURIComponent(space)}/list?` + qs.toString());
+    if (!res.ok) throw new Error(`Drive list failed (HTTP ${res.status})`);
+    const data = await res.json();
+    const nodes = (data.nodes || []).filter((n) => n.kind === 'file' && !n.deleted_at);
+    nodes.sort((a, b) => (b.updated_at || 0) - (a.updated_at || 0));
+    return { space: data.space || space, nodes, latest_rev: data.latest_rev || 0 };
+  }
+
+  async function driveUploadBytes(space, path, bytes, mime) {
+    const { deviceName } = await getSettings();
+    const qs = new URLSearchParams({ path, device: deviceName });
+    const res = await apiFetch(`/api/drive/${encodeURIComponent(space)}/file?` + qs.toString(), {
+      method: 'PUT',
+      headers: { 'Content-Type': mime || 'application/octet-stream' },
+      body: bytes,
+    });
+    if (!res.ok) throw new Error(`Drive upload failed (HTTP ${res.status})`);
+    return res.json();
+  }
+
+  async function driveCreateShare(space, path) {
+    const res = await apiFetch('/api/shares', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ space, path }),
+    });
+    if (!res.ok) throw new Error(`Share creation failed (HTTP ${res.status})`);
+    return res.json();
+  }
+
+  async function fetchContentB64(apiPath) {
+    const res = await apiFetch(apiPath);
+    if (!res.ok) throw new Error(`Download failed (HTTP ${res.status})`);
+    const mime = res.headers.get('content-type') || 'application/octet-stream';
+    const buf = new Uint8Array(await res.arrayBuffer());
+    return { b64: C.b64Enc(buf), mime, size: buf.byteLength };
+  }
+
+  // ---- Browser Right-Click Context Menus (1Password / KeePass style + Chute Drop) ----
+  function setupContextMenus() {
+    if (!api.hasContextMenus) return;
+    const cm = api.raw.contextMenus;
+    const build = () => {
+      const add = (opts) => {
+        try { cm.create(opts, () => { void (api.raw.runtime && api.raw.runtime.lastError); }); } catch (_) {}
+      };
+      add({ id: 'chute-root', title: 'Chute', contexts: ['all'] });
+
+      // Editable input actions (Vault + Drop paste)
+      add({ id: 'chute-cm-fill-login', parentId: 'chute-root', title: 'Autofill Login', contexts: ['editable'] });
+      add({ id: 'chute-cm-fill-card', parentId: 'chute-root', title: 'Autofill Credit Card', contexts: ['editable'] });
+      add({ id: 'chute-cm-copy-totp', parentId: 'chute-root', title: 'Copy 2FA Code', contexts: ['editable'] });
+      add({ id: 'chute-cm-gen-pw', parentId: 'chute-root', title: 'Generate && Fill Password', contexts: ['editable'] });
+      add({ id: 'chute-cm-sep-edit', parentId: 'chute-root', type: 'separator', contexts: ['editable'] });
+      add({ id: 'chute-cm-paste-drop', parentId: 'chute-root', title: 'Paste Latest Drop', contexts: ['editable'] });
+
+      // Send-to-Drop actions (selection, link, image, page)
+      add({ id: 'chute-cm-drop-selection', parentId: 'chute-root', title: 'Send Selection to Drop', contexts: ['selection'] });
+      add({ id: 'chute-cm-drop-link', parentId: 'chute-root', title: 'Send Link to Drop', contexts: ['link'] });
+      add({ id: 'chute-cm-drop-image', parentId: 'chute-root', title: 'Send Image to Drop', contexts: ['image'] });
+      add({ id: 'chute-cm-drop-page', parentId: 'chute-root', title: 'Send Page URL to Drop', contexts: ['page'] });
+
+      // Global shortcut to Chute Web
+      add({ id: 'chute-cm-sep-global', parentId: 'chute-root', type: 'separator', contexts: ['all'] });
+      add({ id: 'chute-cm-open-chute', parentId: 'chute-root', title: 'Open Chute', contexts: ['all'] });
+    };
+    try {
+      const ret = cm.removeAll(() => {
+        void (api.raw.runtime && api.raw.runtime.lastError);
+        build();
+      });
+      if (ret && typeof ret.then === 'function') {
+        ret.then(build, build);
+      }
+    } catch (_) {
+      build();
+    }
+  }
+
+  async function toastInTab(tabId, text) {
+    if (!tabId) return;
+    try { await api.tabsSendMessage(tabId, { type: 'CHUTE_TOAST', toast: text }); } catch (_) {}
+  }
+
+  if (api.hasContextMenus) {
+    setupContextMenus();
+    if (api.raw.runtime && api.raw.runtime.onInstalled) {
+      api.raw.runtime.onInstalled.addListener(() => setupContextMenus());
+    }
+    if (api.raw.runtime && api.raw.runtime.onStartup) {
+      api.raw.runtime.onStartup.addListener(() => setupContextMenus());
+    }
+    if (api.raw.contextMenus.onClicked) {
+      api.raw.contextMenus.onClicked.addListener(async (info, tab) => {
+        const tabId = tab && tab.id;
+        const tabUrl = (tab && tab.url) || info.pageUrl || '';
+        try {
+          switch (info.menuItemId) {
+            case 'chute-cm-fill-login': {
+              const ok = await hydrateFromSession();
+              if (!ok) {
+                await toastInTab(tabId, 'Unlock Chute Vault in the toolbar icon first');
+                await api.openPopup();
+                return;
+              }
+              await ensureFreshItems(15_000);
+              const { logins } = matchItemsForUrl(tabUrl);
+              if (!logins.length) {
+                await toastInTab(tabId, 'No Chute login saved for this site');
+                return;
+              }
+              if (logins.length === 1) {
+                await fillLoginInTab(tabId, tabUrl, logins[0].env.id);
+              } else {
+                await fillLoginInTab(tabId, tabUrl, logins[0].env.id);
+              }
+              break;
+            }
+            case 'chute-cm-fill-card': {
+              const ok = await hydrateFromSession();
+              if (!ok) {
+                await toastInTab(tabId, 'Unlock Chute Vault in the toolbar icon first');
+                await api.openPopup();
+                return;
+              }
+              await ensureFreshItems(15_000);
+              const { cards } = matchItemsForUrl(tabUrl);
+              if (!cards.length) {
+                await toastInTab(tabId, 'No credit card saved in Chute Vault');
+                return;
+              }
+              await fillCardInTab(tabId, cards[0].env.id);
+              break;
+            }
+            case 'chute-cm-copy-totp': {
+              const ok = await hydrateFromSession();
+              if (!ok) {
+                await toastInTab(tabId, 'Unlock Chute Vault first');
+                await api.openPopup();
+                return;
+              }
+              await ensureFreshItems(15_000);
+              const { logins } = matchItemsForUrl(tabUrl);
+              const withTotp = logins.find((x) => x.data && x.data.totp);
+              if (!withTotp) {
+                await toastInTab(tabId, 'No 2FA code saved for this site');
+                return;
+              }
+              const totp = await C.computeTotp(withTotp.data.totp);
+              if (!totp) {
+                await toastInTab(tabId, 'Invalid TOTP secret');
+                return;
+              }
+              await api.tabsSendMessage(tabId, {
+                type: 'CHUTE_COPY_AND_TOAST',
+                text: totp.raw,
+                toast: `Copied 2FA: ${totp.formatted} (${totp.rem}s)`,
+              });
+              break;
+            }
+            case 'chute-cm-gen-pw': {
+              const pw = C.generatePassword(24);
+              await api.tabsSendMessage(tabId, { type: 'CHUTE_INSERT_GENERATED', password: pw });
+              break;
+            }
+            case 'chute-cm-paste-drop': {
+              const items = await dropList(15);
+              const textItem = items.find((it) => it.kind === 'text' || it.kind === 'url');
+              if (!textItem) {
+                await toastInTab(tabId, 'No text/URL item in Chute Drop');
+                return;
+              }
+              const { text } = await dropGetText(textItem.id);
+              await api.tabsSendMessage(tabId, {
+                type: 'CHUTE_INSERT_TEXT',
+                text,
+                toast: `Pasted from Drop (${textItem.source_device || 'device'})`,
+                fallbackToast: `Copied from Drop (${textItem.source_device || 'device'})`,
+              });
+              break;
+            }
+            case 'chute-cm-drop-selection': {
+              if (!info.selectionText) return;
+              await dropSendText(info.selectionText);
+              await toastInTab(tabId, 'Sent selection to Chute Drop');
+              break;
+            }
+            case 'chute-cm-drop-link': {
+              if (!info.linkUrl) return;
+              await dropSendText(info.linkUrl);
+              await toastInTab(tabId, 'Sent link to Chute Drop');
+              break;
+            }
+            case 'chute-cm-drop-image': {
+              if (!info.srcUrl) return;
+              let uploaded = false;
+              if (/^https?:\/\//i.test(info.srcUrl)) {
+                try {
+                  const imgRes = await fetch(info.srcUrl);
+                  if (imgRes.ok) {
+                    const ct = imgRes.headers.get('content-type') || 'image/png';
+                    const bytes = new Uint8Array(await imgRes.arrayBuffer());
+                    if (bytes.byteLength > 0 && bytes.byteLength <= 20 * 1024 * 1024) {
+                      const ext = ct.includes('jpeg') ? 'jpg' : ct.includes('webp') ? 'webp' : ct.includes('gif') ? 'gif' : 'png';
+                      await dropSendBytes(bytes, `drop-${Date.now()}.${ext}`, ct);
+                      uploaded = true;
+                    }
+                  }
+                } catch (_) {}
+              }
+              if (!uploaded) await dropSendText(info.srcUrl);
+              await toastInTab(tabId, uploaded ? 'Sent image to Chute Drop' : 'Sent image URL to Chute Drop');
+              break;
+            }
+            case 'chute-cm-drop-page': {
+              if (!tabUrl) return;
+              await dropSendText(tabUrl);
+              await toastInTab(tabId, 'Sent page URL to Chute Drop');
+              break;
+            }
+            case 'chute-cm-open-chute': {
+              const { serverUrl } = await getSettings();
+              await api.tabsCreate({ url: serverUrl });
+              break;
+            }
+          }
+        } catch (err) {
+          await toastInTab(tabId, 'Chute: ' + (err && err.message ? err.message : String(err)));
+        }
+      });
+    }
+  }
+
   // Approval polling: use MV3 alarms when available, else fallback to setInterval (Ladybird/MV2).
   if (api.hasAlarms) {
     if (api.raw.runtime && api.raw.runtime.onInstalled) {
@@ -1010,6 +1305,69 @@
         mem.lastCapturedLogin = null;
         if (api.hasSessionStorage) await api.storageSessionRemove('lastCapturedLogin');
         return { ok: true };
+      }
+
+      case 'DROP_LIST': {
+        const items = await dropList(msg.limit || 30, msg.query || '');
+        return { ok: true, items };
+      }
+
+      case 'DROP_GET_TEXT': {
+        const out = await dropGetText(msg.id);
+        return { ok: true, ...out };
+      }
+
+      case 'DROP_GET_BLOB_B64': {
+        const out = await fetchContentB64(`/api/items/${encodeURIComponent(msg.id)}/content`);
+        return { ok: true, ...out };
+      }
+
+      case 'DROP_SEND_TEXT': {
+        const item = await dropSendText(msg.text || '');
+        return { ok: true, item };
+      }
+
+      case 'DROP_SEND_FILE': {
+        const bytes = C.b64Dec(msg.b64 || '');
+        const item = await dropSendBytes(bytes, msg.filename || 'file.bin', msg.mime || 'application/octet-stream');
+        return { ok: true, item };
+      }
+
+      case 'DROP_DELETE': {
+        await dropDelete(msg.id);
+        return { ok: true };
+      }
+
+      case 'DRIVE_LIST': {
+        const data = await driveList(msg.space || 'sync', msg.query || '');
+        return { ok: true, ...data };
+      }
+
+      case 'DRIVE_GET_BLOB_B64': {
+        const qs = new URLSearchParams({ path: msg.path || '' });
+        const out = await fetchContentB64(`/api/drive/${encodeURIComponent(msg.space || 'sync')}/content?` + qs.toString());
+        return { ok: true, ...out };
+      }
+
+      case 'DRIVE_UPLOAD_FILE': {
+        const bytes = C.b64Dec(msg.b64 || '');
+        const out = await driveUploadBytes(msg.space || 'sync', msg.path || 'upload.bin', bytes, msg.mime || 'application/octet-stream');
+        return { ok: true, ...out };
+      }
+
+      case 'DRIVE_CREATE_SHARE': {
+        const out = await driveCreateShare(msg.space || 'sync', msg.path || '');
+        return { ok: true, ...out };
+      }
+
+      case 'PASTE_INTO_TAB': {
+        const resp = await api.tabsSendMessage(msg.tabId, {
+          type: 'CHUTE_INSERT_TEXT',
+          text: msg.text || '',
+          toast: msg.toast || 'Pasted from Chute Drop',
+          fallbackToast: 'Copied from Chute Drop',
+        });
+        return { ok: true, ...(resp || {}) };
       }
 
       default:
