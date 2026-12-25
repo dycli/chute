@@ -61,7 +61,7 @@ let
       };
       cargoRoot = "desktop";
       buildAndTestSubdir = "desktop";
-      cargoHash = "sha256-78jXnS4csmir1PX6vNJsUsTje7rgCEj+QLKKE2f0qjc=";
+      cargoHash = "sha256-5nUL1BkFXGvOf4LpdYxGQnADdhyV8Z1mntCtGbSqb0I=";
       meta = {
         description = "Native Rune desktop app for Chute Drop, Sync, Crate, and Zero-Knowledge Vault";
         license = lib.licenses.asl20;
