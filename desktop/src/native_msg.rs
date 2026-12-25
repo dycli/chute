@@ -12,6 +12,10 @@ use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
+use zeroize::Zeroize;
+
+/// Maximum IPC JSON request line accepted over `chute-vault.sock` (64 KiB).
+const MAX_IPC_LINE_BYTES: u64 = 64 * 1024;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -25,11 +29,41 @@ pub struct LinkedVaultSession {
     pub vault_keys_b64: HashMap<String, String>,
 }
 
+impl Drop for LinkedVaultSession {
+    fn drop(&mut self) {
+        self.master_key_b64.zeroize();
+        self.priv_pkcs8_b64.zeroize();
+        for v in self.vault_keys_b64.values_mut() {
+            v.zeroize();
+        }
+    }
+}
+
 pub fn socket_path() -> PathBuf {
     if let Some(rt) = std::env::var_os("XDG_RUNTIME_DIR").filter(|s| !s.is_empty()) {
         return PathBuf::from(rt).join("chute-vault.sock");
     }
-    std::env::temp_dir().join(format!("chute-vault-{}.sock", std::process::id()))
+    #[cfg(unix)]
+    let uid = unsafe { libc::geteuid() };
+    #[cfg(not(unix))]
+    let uid = std::process::id();
+    let dir = std::env::temp_dir().join(format!("chute-vault-{uid}"));
+    let _ = std::fs::create_dir_all(&dir);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
+    }
+    dir.join("chute-vault.sock")
+}
+
+#[cfg(unix)]
+fn peer_is_same_uid(stream: &tokio::net::UnixStream) -> bool {
+    let my_uid = unsafe { libc::geteuid() };
+    match stream.peer_cred() {
+        Ok(cred) => cred.uid() == my_uid,
+        Err(_) => false,
+    }
 }
 
 #[cfg(unix)]
@@ -38,13 +72,17 @@ pub fn spawn_ipc_server(
     shared: Arc<RwLock<Option<LinkedVaultSession>>>,
 ) {
     use std::os::unix::fs::PermissionsExt;
-    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
     use tokio::net::UnixListener;
 
     let path = socket_path();
     rt.spawn(async move {
         let _ = std::fs::remove_file(&path);
-        let Ok(listener) = UnixListener::bind(&path) else {
+        // Bind under restrictive umask so the socket is never world-accessible even briefly.
+        let prev_umask = unsafe { libc::umask(0o077) };
+        let bind_res = UnixListener::bind(&path);
+        unsafe { libc::umask(prev_umask) };
+        let Ok(listener) = bind_res else {
             return;
         };
         let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
@@ -53,10 +91,14 @@ pub fn spawn_ipc_server(
             let Ok((stream, _)) = listener.accept().await else {
                 break;
             };
+            // Defense-in-depth: verify SO_PEERCRED UID matches this process owner.
+            if !peer_is_same_uid(&stream) {
+                continue;
+            }
             let shared = shared.clone();
             tokio::spawn(async move {
                 let (r, mut w) = stream.into_split();
-                let mut reader = BufReader::new(r);
+                let mut reader = BufReader::new(r.take(MAX_IPC_LINE_BYTES));
                 let mut line = String::new();
                 if reader.read_line(&mut line).await.is_ok() {
                     let req: serde_json::Value =
@@ -66,7 +108,7 @@ pub fn spawn_ipc_server(
                         "PING" => serde_json::json!({
                             "ok": true,
                             "app": "chute-desktop",
-                            "unlocked": shared.read().ok().and_then(|g| g.clone()).is_some(),
+                            "unlocked": shared.read().ok().is_some_and(|g| g.is_some()),
                         }),
                         "GET_SESSION" => match shared.read().ok().and_then(|g| g.clone()) {
                             Some(sess) => serde_json::json!({
@@ -87,6 +129,7 @@ pub fn spawn_ipc_server(
                     if let Ok(mut out) = serde_json::to_string(&resp) {
                         out.push('\n');
                         let _ = w.write_all(out.as_bytes()).await;
+                        out.zeroize();
                     }
                 }
             });
@@ -197,5 +240,12 @@ mod tests {
         let decoded = read_native_frame(&mut cur).unwrap().unwrap();
         assert_eq!(decoded, msg);
         assert!(read_native_frame(&mut cur).unwrap().is_none());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn peer_cred_accepts_same_uid_pair() {
+        let (a, _b) = tokio::net::UnixStream::pair().unwrap();
+        assert!(peer_is_same_uid(&a));
     }
 }

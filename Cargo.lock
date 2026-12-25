@@ -296,6 +296,7 @@ dependencies = [
  "toml",
  "tracing",
  "tracing-subscriber",
+ "zeroize",
  "zip",
 ]
 

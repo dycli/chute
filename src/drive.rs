@@ -811,18 +811,11 @@ impl Store {
 
         let dest = self.chunk_fs_path(&expected);
         if !dest.is_file() {
-            if let Some(parent) = dest.parent() {
-                std::fs::create_dir_all(parent)?;
-            }
             let (stored_bytes, encrypted) = self.cipher().seal(&expected, plaintext)?;
-            let tmp = dest.with_extension(format!("tmp.{}", random_token(6)));
-            std::fs::write(&tmp, &stored_bytes)
-                .with_context(|| format!("writing temp chunk {}", tmp.display()))?;
-            if let Err(e) = std::fs::rename(&tmp, &dest) {
-                let _ = std::fs::remove_file(&tmp);
-                if !dest.is_file() {
-                    return Err(e).context("renaming chunk into place");
-                }
+            if let Err(e) = crate::crypto::atomic_write_file(&dest, &stored_bytes, Some(0o600))
+                && !dest.is_file()
+            {
+                return Err(e).context("storing chunk atomically");
             }
             let conn = self.conn().lock().expect("store mutex poisoned");
             conn.execute(
@@ -2553,7 +2546,7 @@ mod tests {
         // Verify raw chunk file on disk does NOT contain plaintext
         let disk_bytes =
             std::fs::read(store.chunks_dir().join(&chunks[0][..2]).join(&chunks[0])).unwrap();
-        assert!(disk_bytes.starts_with(b"CHUTE1"));
+        assert!(disk_bytes.starts_with(b"CHUTE2"));
         assert!(!disk_bytes.windows(5).any(|w| w == b"hello"));
 
         let CommitOutcome::Committed(n1) = store

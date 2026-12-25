@@ -147,6 +147,79 @@ impl Drop for PresenceGuard {
     }
 }
 
+/// Sliding-window failed-authentication / password-guess rate limiter.
+/// Bounded map prevents memory exhaustion under distributed probes.
+#[derive(Default)]
+pub struct AuthRateLimiter {
+    buckets: Mutex<HashMap<String, Vec<std::time::Instant>>>,
+}
+
+impl AuthRateLimiter {
+    const MAX_BUCKETS: usize = 4096;
+
+    /// Returns `Some(retry_after_secs)` if `key` has reached `max_failures` within `window`.
+    pub fn check_blocked(&self, key: &str, max_failures: usize, window: Duration) -> Option<u64> {
+        let now = std::time::Instant::now();
+        let mut map = self.buckets.lock().expect("rate limiter mutex poisoned");
+        let entries = map.get_mut(key)?;
+        entries.retain(|t| now.saturating_duration_since(*t) < window);
+        if entries.is_empty() {
+            map.remove(key);
+            return None;
+        }
+        if entries.len() >= max_failures {
+            let oldest = entries[0];
+            let elapsed = now.saturating_duration_since(oldest);
+            let remaining = window.saturating_sub(elapsed).as_secs().max(1);
+            return Some(remaining);
+        }
+        None
+    }
+
+    pub fn record_failure(&self, key: &str, window: Duration) {
+        let now = std::time::Instant::now();
+        let mut map = self.buckets.lock().expect("rate limiter mutex poisoned");
+        if !map.contains_key(key) && map.len() >= Self::MAX_BUCKETS {
+            map.retain(|_, v| {
+                v.retain(|t| now.saturating_duration_since(*t) < window);
+                !v.is_empty()
+            });
+            if map.len() >= Self::MAX_BUCKETS {
+                map.clear();
+            }
+        }
+        let entries = map.entry(key.to_owned()).or_default();
+        entries.retain(|t| now.saturating_duration_since(*t) < window);
+        entries.push(now);
+    }
+
+    pub fn clear(&self, key: &str) {
+        let mut map = self.buckets.lock().expect("rate limiter mutex poisoned");
+        map.remove(key);
+    }
+}
+
+pub fn client_ip_key(headers: &HeaderMap) -> String {
+    if let Some(ip) = headers
+        .get("x-real-ip")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return ip.to_owned();
+    }
+    if let Some(xff) = headers
+        .get("x-forwarded-for")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.split(',').next())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return xff.to_owned();
+    }
+    "local".to_owned()
+}
+
 pub struct AppState {
     pub store: Arc<Store>,
     pub token: String,
@@ -157,6 +230,7 @@ pub struct AppState {
     pub shutdown_tx: watch::Sender<bool>,
     pub presence: Arc<PresenceMap>,
     pub whois: Arc<TailscaleWhoIs>,
+    pub rate_limiter: Arc<AuthRateLimiter>,
 }
 
 impl AppState {
@@ -199,6 +273,7 @@ impl AppState {
             shutdown_tx,
             presence: Arc::new(PresenceMap::default()),
             whois: Arc::new(TailscaleWhoIs::new(tailscale_socket)),
+            rate_limiter: Arc::new(AuthRateLimiter::default()),
         })
     }
 
@@ -481,7 +556,43 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/chute.apk", get(serve_apk))
         .nest("/api", api)
         .merge(public_routes())
+        .layer(middleware::from_fn(security_headers_middleware))
         .with_state(state)
+}
+
+async fn security_headers_middleware(req: Request, next: Next) -> Response {
+    let path = req.uri().path().to_owned();
+    let mut resp = next.run(req).await;
+    let headers = resp.headers_mut();
+    headers
+        .entry(header::X_CONTENT_TYPE_OPTIONS)
+        .or_insert(HeaderValue::from_static("nosniff"));
+    headers
+        .entry(header::X_FRAME_OPTIONS)
+        .or_insert(HeaderValue::from_static("DENY"));
+    headers
+        .entry(header::REFERRER_POLICY)
+        .or_insert(HeaderValue::from_static("no-referrer"));
+    headers
+        .entry(header::HeaderName::from_static("permissions-policy"))
+        .or_insert(HeaderValue::from_static(
+            "camera=(), microphone=(), geolocation=(), payment=(), usb=()",
+        ));
+    if path == "/" {
+        headers
+            .entry(header::CONTENT_SECURITY_POLICY)
+            .or_insert(HeaderValue::from_static(
+                "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' blob:; connect-src 'self'; object-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'",
+            ));
+        headers
+            .entry(header::CACHE_CONTROL)
+            .or_insert(HeaderValue::from_static("no-cache"));
+    } else if path.starts_with("/api/") {
+        headers
+            .entry(header::CACHE_CONTROL)
+            .or_insert(HeaderValue::from_static("no-store"));
+    }
+    resp
 }
 
 pub async fn serve(config: &Config) -> Result<()> {
@@ -671,9 +782,30 @@ async fn require_auth(
         })
         .map(str::to_owned);
 
+    const API_AUTH_WINDOW: Duration = Duration::from_secs(300);
+    const API_AUTH_MAX_FAILS: usize = 30;
+    let auth_bucket = format!("api_auth:{}", client_ip_key(req.headers()));
+
     // 1. Bearer token (legacy admin CHUTE_TOKEN or per-user cht_* token).
     if let Some(tok) = provided.as_deref().filter(|s| !s.is_empty()) {
+        if let Some(retry_after) =
+            state
+                .rate_limiter
+                .check_blocked(&auth_bucket, API_AUTH_MAX_FAILS, API_AUTH_WINDOW)
+        {
+            return (
+                StatusCode::TOO_MANY_REQUESTS,
+                [(
+                    header::RETRY_AFTER,
+                    HeaderValue::from_str(&retry_after.to_string())
+                        .unwrap_or_else(|_| HeaderValue::from_static("60")),
+                )],
+                Json(json!({ "error": "too many failed authentication attempts" })),
+            )
+                .into_response();
+        }
         if token_matches(&state.token, tok) {
+            state.rate_limiter.clear(&auth_bucket);
             let user = state.store.get_user(OWNER_USER_ID).ok().flatten();
             let auth = AuthUser {
                 user_id: OWNER_USER_ID,
@@ -697,6 +829,7 @@ async fn require_auth(
         if let Ok(Ok(Some(u))) =
             tokio::task::spawn_blocking(move || store.verify_user_token(&tok_owned)).await
         {
+            state.rate_limiter.clear(&auth_bucket);
             let auth = AuthUser {
                 user_id: u.id,
                 handle: u.handle,
@@ -708,6 +841,9 @@ async fn require_auth(
             req.extensions_mut().insert(auth);
             return next.run(req).await;
         }
+        state
+            .rate_limiter
+            .record_failure(&auth_bucket, API_AUTH_WINDOW);
         return (
             StatusCode::UNAUTHORIZED,
             [(header::WWW_AUTHENTICATE, "Bearer")],

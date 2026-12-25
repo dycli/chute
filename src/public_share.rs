@@ -2,8 +2,9 @@ use crate::drive::{
     CommitInput, CommitOutcome, DriveNode, ShareRecord, Space, is_safe_inline_mime,
     normalize_drive_path,
 };
-use crate::server::{AppState, SseMessage};
+use crate::server::{AppState, SseMessage, client_ip_key};
 use crate::store::{format_bytes, sanitize_filename, sha256_hex};
+use axum::Form;
 use axum::Json;
 use axum::Router;
 use axum::body::Body;
@@ -11,21 +12,35 @@ use axum::extract::{DefaultBodyLimit, Path, Query, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{get, post};
-use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
+use percent_encoding::{NON_ALPHANUMERIC, percent_decode_str, utf8_percent_encode};
 use serde::Deserialize;
 use serde_json::json;
 use std::io::{Cursor, Write};
 use std::sync::Arc;
+use std::time::Duration;
 use zip::write::SimpleFileOptions;
+
+const SHARE_PW_WINDOW: Duration = Duration::from_secs(300);
+const SHARE_PW_MAX_FAILS: usize = 10;
+const SHARE_COOKIE_NAME: &str = "chute_sp";
+const UPLOAD_COOKIE_NAME: &str = "chute_up";
+
+#[derive(Debug, Deserialize)]
+struct PasswordForm {
+    p: String,
+}
 
 /// Unbound routes for `/s/*` (outbound share links) and `/u/*` (inbound blind file requests),
 /// suitable for merging into a host Axum router.
 pub fn public_routes() -> Router<Arc<AppState>> {
     Router::new()
-        .route("/s/{token}", get(share_page))
+        .route("/s/{token}", get(share_page).post(share_unlock_post))
         .route("/s/{token}/download", get(share_download))
         .route("/s/{token}/zip", get(share_zip))
-        .route("/u/{token}", get(upload_request_page))
+        .route(
+            "/u/{token}",
+            get(upload_request_page).post(upload_unlock_post),
+        )
         .route(
             "/u/{token}/chunk/{sha256}",
             post(upload_request_chunk).layer(DefaultBodyLimit::max(5 * 1024 * 1024)),
@@ -91,16 +106,69 @@ fn esc_html(s: &str) -> String {
         .replace('\'', "&#39;")
 }
 
-fn extract_password(headers: &HeaderMap, query_p: Option<&str>) -> Option<String> {
-    if let Some(p) = query_p.filter(|s| !s.is_empty()) {
-        return Some(p.to_owned());
+fn extract_cookie(headers: &HeaderMap, name: &str) -> Option<String> {
+    let raw = headers.get(header::COOKIE)?.to_str().ok()?;
+    for part in raw.split(';') {
+        let (k, v) = part.trim().split_once('=')?;
+        if k.trim() == name {
+            let decoded = percent_decode_str(v.trim()).decode_utf8().ok()?;
+            if !decoded.is_empty() {
+                return Some(decoded.into_owned());
+            }
+        }
     }
-    headers
+    None
+}
+
+/// Extracts password from `X-Chute-Password` header, HttpOnly unlock cookie, or legacy `?p=` query.
+/// Returns `(password, came_from_query)` so browser links avoid repeating `?p=` when cookie-authenticated.
+fn extract_password_with_source(
+    headers: &HeaderMap,
+    cookie_name: &str,
+    query_p: Option<&str>,
+) -> (Option<String>, bool) {
+    if let Some(h) = headers
         .get("x-chute-password")
         .and_then(|v| v.to_str().ok())
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .map(str::to_owned)
+    {
+        return (Some(h.to_owned()), false);
+    }
+    if let Some(c) = extract_cookie(headers, cookie_name) {
+        return (Some(c), false);
+    }
+    if let Some(p) = query_p.filter(|s| !s.is_empty()) {
+        return (Some(p.to_owned()), true);
+    }
+    (None, false)
+}
+
+fn rate_limited_response(retry_after: u64) -> Response {
+    let mut hdrs = security_headers();
+    if let Ok(v) = HeaderValue::from_str(&retry_after.to_string()) {
+        hdrs.insert(header::RETRY_AFTER, v);
+    }
+    (
+        StatusCode::TOO_MANY_REQUESTS,
+        hdrs,
+        "too many password attempts — please try again shortly",
+    )
+        .into_response()
+}
+
+fn build_unlock_cookie(
+    cookie_name: &str,
+    path_prefix: &str,
+    token: &str,
+    pw: &str,
+) -> Option<HeaderValue> {
+    let enc_pw = utf8_percent_encode(pw, NON_ALPHANUMERIC);
+    let enc_tok = utf8_percent_encode(token, NON_ALPHANUMERIC);
+    HeaderValue::from_str(&format!(
+        "{cookie_name}={enc_pw}; Path={path_prefix}/{enc_tok}; HttpOnly; SameSite=Strict; Max-Age=43200"
+    ))
+    .ok()
 }
 
 fn resolve_share_node(
@@ -154,7 +222,7 @@ input{{width:100%;box-sizing:border-box;padding:10px 12px;border-radius:8px;bord
 button{{width:100%;padding:10px;border-radius:8px;border:0;background:#4493f8;color:#0d1117;font-weight:600;font:inherit;cursor:pointer}}
 .err{{background:rgba(248,81,73,.14);color:#f85149;padding:8px 10px;border-radius:8px;margin-bottom:10px;font-size:.88rem}}
 </style></head><body><div class="card"><h1>{title}</h1><p>Enter the password to continue.</p>{err}
-<form method="GET"><input type="password" name="p" placeholder="Password" required autofocus><button type="submit">Unlock</button></form>
+<form method="POST"><input type="password" name="p" placeholder="Password" required autofocus><button type="submit">Unlock</button></form>
 </div></body></html>"#,
         title = esc_html(title)
     )
@@ -177,8 +245,21 @@ async fn share_page(
         );
     };
 
-    let pw = extract_password(&headers, q.p.as_deref());
+    let bucket = format!("share_pw:{}:{}", client_ip_key(&headers), token);
+    let (pw, from_query) =
+        extract_password_with_source(&headers, SHARE_COOKIE_NAME, q.p.as_deref());
+    if pw.is_some()
+        && let Some(retry) =
+            state
+                .rate_limiter
+                .check_blocked(&bucket, SHARE_PW_MAX_FAILS, SHARE_PW_WINDOW)
+    {
+        return rate_limited_response(retry);
+    }
     if !state.store.verify_share_password(&share, pw.as_deref()) {
+        if pw.is_some() {
+            state.rate_limiter.record_failure(&bucket, SHARE_PW_WINDOW);
+        }
         return html_response(
             StatusCode::UNAUTHORIZED,
             password_gate_html(
@@ -186,6 +267,9 @@ async fn share_page(
                 pw.is_some(),
             ),
         );
+    }
+    if pw.is_some() {
+        state.rate_limiter.clear(&bucket);
     }
 
     let st = state.clone();
@@ -199,10 +283,13 @@ async fn share_page(
         );
     };
 
-    let pw_qs = pw
-        .as_deref()
-        .map(|p| format!("&p={}", utf8_percent_encode(p, NON_ALPHANUMERIC)))
-        .unwrap_or_default();
+    let pw_qs = if from_query {
+        pw.as_deref()
+            .map(|p| format!("&p={}", utf8_percent_encode(p, NON_ALPHANUMERIC)))
+            .unwrap_or_default()
+    } else {
+        String::new()
+    };
     let name = node.path.rsplit('/').next().unwrap_or(&node.path);
     let title = share.label.as_deref().unwrap_or(name);
 
@@ -230,10 +317,13 @@ async fn share_page(
                 tok = esc_html(&token),
             ));
         }
-        let zip_qs = pw
-            .as_deref()
-            .map(|p| format!("?p={}", utf8_percent_encode(p, NON_ALPHANUMERIC)))
-            .unwrap_or_default();
+        let zip_qs = if from_query {
+            pw.as_deref()
+                .map(|p| format!("?p={}", utf8_percent_encode(p, NON_ALPHANUMERIC)))
+                .unwrap_or_default()
+        } else {
+            String::new()
+        };
 
         let page = format!(
             r#"<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
@@ -294,6 +384,52 @@ h1{{margin:0 0 6px;font-size:1.2rem;word-break:break-word}}.meta{{color:#8b949e;
     html_response(StatusCode::OK, page)
 }
 
+async fn share_unlock_post(
+    State(state): State<Arc<AppState>>,
+    Path(token): Path<String>,
+    headers: HeaderMap,
+    Form(form): Form<PasswordForm>,
+) -> Response {
+    let bucket = format!("share_pw:{}:{}", client_ip_key(&headers), token);
+    if let Some(retry) =
+        state
+            .rate_limiter
+            .check_blocked(&bucket, SHARE_PW_MAX_FAILS, SHARE_PW_WINDOW)
+    {
+        return rate_limited_response(retry);
+    }
+    let store = state.store.clone();
+    let tok = token.clone();
+    let Ok(Ok(Some(share))) =
+        tokio::task::spawn_blocking(move || store.get_active_share(&tok)).await
+    else {
+        return html_response(
+            StatusCode::NOT_FOUND,
+            "<!doctype html><body style='background:#0d1117;color:#8b949e;font:15px system-ui;display:grid;place-items:center;height:100vh;margin:0'>Link expired or not found.</body>".to_owned(),
+        );
+    };
+    if !state
+        .store
+        .verify_share_password(&share, Some(form.p.as_str()))
+    {
+        state.rate_limiter.record_failure(&bucket, SHARE_PW_WINDOW);
+        return html_response(
+            StatusCode::UNAUTHORIZED,
+            password_gate_html(share.label.as_deref().unwrap_or("Shared via Chute"), true),
+        );
+    }
+    state.rate_limiter.clear(&bucket);
+    let mut hdrs = security_headers();
+    if let Some(cookie) = build_unlock_cookie(SHARE_COOKIE_NAME, "/s", &token, &form.p) {
+        hdrs.insert(header::SET_COOKIE, cookie);
+    }
+    let enc_tok = utf8_percent_encode(&token, NON_ALPHANUMERIC);
+    if let Ok(loc) = HeaderValue::from_str(&format!("/s/{enc_tok}")) {
+        hdrs.insert(header::LOCATION, loc);
+    }
+    (StatusCode::SEE_OTHER, hdrs).into_response()
+}
+
 async fn share_download(
     State(state): State<Arc<AppState>>,
     Path(token): Path<String>,
@@ -307,9 +443,24 @@ async fn share_download(
     else {
         return (StatusCode::NOT_FOUND, "not found").into_response();
     };
-    let pw = extract_password(&headers, q.p.as_deref());
+    let bucket = format!("share_pw:{}:{}", client_ip_key(&headers), token);
+    let (pw, _) = extract_password_with_source(&headers, SHARE_COOKIE_NAME, q.p.as_deref());
+    if pw.is_some()
+        && let Some(retry) =
+            state
+                .rate_limiter
+                .check_blocked(&bucket, SHARE_PW_MAX_FAILS, SHARE_PW_WINDOW)
+    {
+        return rate_limited_response(retry);
+    }
     if !state.store.verify_share_password(&share, pw.as_deref()) {
+        if pw.is_some() {
+            state.rate_limiter.record_failure(&bucket, SHARE_PW_WINDOW);
+        }
         return (StatusCode::UNAUTHORIZED, "password required").into_response();
+    }
+    if pw.is_some() {
+        state.rate_limiter.clear(&bucket);
     }
 
     let st = state.clone();
@@ -367,9 +518,24 @@ async fn share_zip(
     else {
         return (StatusCode::NOT_FOUND, "not found").into_response();
     };
-    let pw = extract_password(&headers, q.p.as_deref());
+    let bucket = format!("share_pw:{}:{}", client_ip_key(&headers), token);
+    let (pw, _) = extract_password_with_source(&headers, SHARE_COOKIE_NAME, q.p.as_deref());
+    if pw.is_some()
+        && let Some(retry) =
+            state
+                .rate_limiter
+                .check_blocked(&bucket, SHARE_PW_MAX_FAILS, SHARE_PW_WINDOW)
+    {
+        return rate_limited_response(retry);
+    }
     if !state.store.verify_share_password(&share, pw.as_deref()) {
+        if pw.is_some() {
+            state.rate_limiter.record_failure(&bucket, SHARE_PW_WINDOW);
+        }
         return (StatusCode::UNAUTHORIZED, "password required").into_response();
+    }
+    if pw.is_some() {
+        state.rate_limiter.clear(&bucket);
     }
     let store = state.store.clone();
     let sid = share.id;
@@ -566,8 +732,21 @@ async fn upload_request_page(
         );
     };
 
-    let pw = extract_password(&headers, q.p.as_deref());
+    let bucket = format!("upload_pw:{}:{}", client_ip_key(&headers), token);
+    let (pw, from_query) =
+        extract_password_with_source(&headers, UPLOAD_COOKIE_NAME, q.p.as_deref());
+    if pw.is_some()
+        && let Some(retry) =
+            state
+                .rate_limiter
+                .check_blocked(&bucket, SHARE_PW_MAX_FAILS, SHARE_PW_WINDOW)
+    {
+        return rate_limited_response(retry);
+    }
     if !state.store.verify_request_password(&req, pw.as_deref()) {
+        if pw.is_some() {
+            state.rate_limiter.record_failure(&bucket, SHARE_PW_WINDOW);
+        }
         return html_response(
             StatusCode::UNAUTHORIZED,
             password_gate_html(
@@ -576,9 +755,14 @@ async fn upload_request_page(
             ),
         );
     }
+    if pw.is_some() {
+        state.rate_limiter.clear(&bucket);
+    }
 
     let title = req.label.as_deref().unwrap_or("Send files");
-    let pw_json = serde_json::to_string(&pw).unwrap_or_else(|_| "null".into());
+    // Only inject PASS into JS if authenticated via legacy ?p=; HttpOnly cookie is sent automatically.
+    let js_pw = if from_query { pw.as_deref() } else { None };
+    let pw_json = serde_json::to_string(&js_pw).unwrap_or_else(|_| "null".into());
     let tok_json = serde_json::to_string(&token).unwrap_or_else(|_| "\"\"".into());
 
     let page = format!(
@@ -647,6 +831,52 @@ async function uploadFiles(files){{
     html_response(StatusCode::OK, page)
 }
 
+async fn upload_unlock_post(
+    State(state): State<Arc<AppState>>,
+    Path(token): Path<String>,
+    headers: HeaderMap,
+    Form(form): Form<PasswordForm>,
+) -> Response {
+    let bucket = format!("upload_pw:{}:{}", client_ip_key(&headers), token);
+    if let Some(retry) =
+        state
+            .rate_limiter
+            .check_blocked(&bucket, SHARE_PW_MAX_FAILS, SHARE_PW_WINDOW)
+    {
+        return rate_limited_response(retry);
+    }
+    let store = state.store.clone();
+    let tok = token.clone();
+    let Ok(Ok(Some(req))) =
+        tokio::task::spawn_blocking(move || store.get_active_upload_request(&tok)).await
+    else {
+        return html_response(
+            StatusCode::NOT_FOUND,
+            "<!doctype html><body style='background:#0d1117;color:#8b949e;font:15px system-ui;display:grid;place-items:center;height:100vh;margin:0'>Upload link expired or not found.</body>".to_owned(),
+        );
+    };
+    if !state
+        .store
+        .verify_request_password(&req, Some(form.p.as_str()))
+    {
+        state.rate_limiter.record_failure(&bucket, SHARE_PW_WINDOW);
+        return html_response(
+            StatusCode::UNAUTHORIZED,
+            password_gate_html(req.label.as_deref().unwrap_or("Send files via Chute"), true),
+        );
+    }
+    state.rate_limiter.clear(&bucket);
+    let mut hdrs = security_headers();
+    if let Some(cookie) = build_unlock_cookie(UPLOAD_COOKIE_NAME, "/u", &token, &form.p) {
+        hdrs.insert(header::SET_COOKIE, cookie);
+    }
+    let enc_tok = utf8_percent_encode(&token, NON_ALPHANUMERIC);
+    if let Ok(loc) = HeaderValue::from_str(&format!("/u/{enc_tok}")) {
+        hdrs.insert(header::LOCATION, loc);
+    }
+    (StatusCode::SEE_OTHER, hdrs).into_response()
+}
+
 async fn upload_request_chunk(
     State(state): State<Arc<AppState>>,
     Path((token, sha)): Path<(String, String)>,
@@ -660,8 +890,20 @@ async fn upload_request_chunk(
     else {
         return (StatusCode::NOT_FOUND, "upload link not found").into_response();
     };
-    let pw = extract_password(&headers, None);
+    let bucket = format!("upload_pw:{}:{}", client_ip_key(&headers), token);
+    let (pw, _) = extract_password_with_source(&headers, UPLOAD_COOKIE_NAME, None);
+    if pw.is_some()
+        && let Some(retry) =
+            state
+                .rate_limiter
+                .check_blocked(&bucket, SHARE_PW_MAX_FAILS, SHARE_PW_WINDOW)
+    {
+        return rate_limited_response(retry);
+    }
     if !state.store.verify_request_password(&req, pw.as_deref()) {
+        if pw.is_some() {
+            state.rate_limiter.record_failure(&bucket, SHARE_PW_WINDOW);
+        }
         return (StatusCode::UNAUTHORIZED, "password required").into_response();
     }
     if req
@@ -692,8 +934,21 @@ async fn upload_request_commit(
     else {
         return (StatusCode::NOT_FOUND, "upload link not found").into_response();
     };
-    let pw = extract_password(&headers, input.password.as_deref());
+    let bucket = format!("upload_pw:{}:{}", client_ip_key(&headers), token);
+    let (pw, _) =
+        extract_password_with_source(&headers, UPLOAD_COOKIE_NAME, input.password.as_deref());
+    if pw.is_some()
+        && let Some(retry) =
+            state
+                .rate_limiter
+                .check_blocked(&bucket, SHARE_PW_MAX_FAILS, SHARE_PW_WINDOW)
+    {
+        return rate_limited_response(retry);
+    }
     if !state.store.verify_request_password(&req, pw.as_deref()) {
+        if pw.is_some() {
+            state.rate_limiter.record_failure(&bucket, SHARE_PW_WINDOW);
+        }
         return (StatusCode::UNAUTHORIZED, "password required").into_response();
     }
 

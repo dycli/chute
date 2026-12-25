@@ -4,7 +4,7 @@
 //!
 //! Cryptographic contract (100% WebCrypto `crypto.subtle` + RustCrypto interoperable):
 //! - Master Key: PBKDF2-HMAC-SHA256 (600,000 iterations, 16-byte salt) -> 32-byte AES-256-GCM key.
-//! - Item encryption: AES-256-GCM (12-byte CSPRNG nonce, AAD = `vault_id:item_id:rev`).
+//! - Item encryption: AES-256-GCM (12-byte CSPRNG nonce, AAD = `vault_id:item_id`).
 //! - Key wrapping (shared family vaults & ephemeral agent approval sealing):
 //!   ECDH P-256 -> HKDF-SHA256(salt = ephemeral SPKI DER, info = "chute-vault-wrap-v1") -> AES-256-GCM.
 //! - Server is strictly blind to plaintext: Water NEVER holds a master key, vault key, or raw secret.
@@ -27,8 +27,11 @@ use rand::rngs::OsRng;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use sha2::Sha256;
+use zeroize::Zeroizing;
 
 pub const DEFAULT_PBKDF2_ITERS: u32 = 600_000;
+pub const MIN_PBKDF2_ITERS: u32 = 100_000;
+pub const MAX_PBKDF2_ITERS: u32 = 5_000_000;
 const WRAP_HKDF_INFO: &[u8] = b"chute-vault-wrap-v1";
 const BACKUP_MAGIC: &str = "chute-vault-backup-v1";
 
@@ -127,8 +130,8 @@ pub fn ecdh_seal_to_public_key(
 
     let shared = eph_sk.diffie_hellman(&recipient_pk);
     let hk = Hkdf::<Sha256>::new(Some(eph_spki.as_bytes()), shared.raw_secret_bytes());
-    let mut wrap_key = [0u8; 32];
-    hk.expand(WRAP_HKDF_INFO, &mut wrap_key)
+    let mut wrap_key = Zeroizing::new([0u8; 32]);
+    hk.expand(WRAP_HKDF_INFO, &mut *wrap_key)
         .map_err(|_| anyhow::anyhow!("HKDF expand failed"))?;
 
     let (nonce, ct) = aes_gcm_encrypt(&wrap_key, eph_spki.as_bytes(), plaintext)?;
@@ -158,8 +161,8 @@ pub fn ecdh_open_with_private_key(
 
     let shared = p256::ecdh::diffie_hellman(sk.to_nonzero_scalar(), epk.as_affine());
     let hk = Hkdf::<Sha256>::new(Some(&epk_der), shared.raw_secret_bytes());
-    let mut wrap_key = [0u8; 32];
-    hk.expand(WRAP_HKDF_INFO, &mut wrap_key)
+    let mut wrap_key = Zeroizing::new([0u8; 32]);
+    hk.expand(WRAP_HKDF_INFO, &mut *wrap_key)
         .map_err(|_| anyhow::anyhow!("HKDF expand failed"))?;
 
     aes_gcm_decrypt(&wrap_key, &nonce, &epk_der, &ct)
@@ -239,26 +242,26 @@ pub fn compute_totp(
 
 /// Minimal RFC 2104 HMAC-SHA1 for RFC 6238 TOTP without adding another crate dependency.
 fn hmac_sha1(key: &[u8], msg: &[u8]) -> [u8; 20] {
-    let mut k = [0u8; 64];
+    let mut k = Zeroizing::new([0u8; 64]);
     if key.len() > 64 {
         let h = sha1_digest(key);
         k[..20].copy_from_slice(&h);
     } else {
         k[..key.len()].copy_from_slice(key);
     }
-    let mut ipad = [0x36u8; 64];
-    let mut opad = [0x5cu8; 64];
+    let mut ipad = Zeroizing::new([0x36u8; 64]);
+    let mut opad = Zeroizing::new([0x5cu8; 64]);
     for i in 0..64 {
         ipad[i] ^= k[i];
         opad[i] ^= k[i];
     }
-    let mut inner = Vec::with_capacity(64 + msg.len());
-    inner.extend_from_slice(&ipad);
+    let mut inner = Zeroizing::new(Vec::with_capacity(64 + msg.len()));
+    inner.extend_from_slice(&*ipad);
     inner.extend_from_slice(msg);
     let inner_hash = sha1_digest(&inner);
 
-    let mut outer = Vec::with_capacity(64 + 20);
-    outer.extend_from_slice(&opad);
+    let mut outer = Zeroizing::new(Vec::with_capacity(64 + 20));
+    outer.extend_from_slice(&*opad);
     outer.extend_from_slice(&inner_hash);
     sha1_digest(&outer)
 }
@@ -418,7 +421,7 @@ pub fn seal_single_file_backup(
 ) -> Result<SingleFileBackup> {
     let mut salt = [0u8; 16];
     OsRng.fill_bytes(&mut salt);
-    let key = derive_master_key(passphrase, &salt, DEFAULT_PBKDF2_ITERS);
+    let key = Zeroizing::new(derive_master_key(passphrase, &salt, DEFAULT_PBKDF2_ITERS));
     let (nonce, ct) = aes_gcm_encrypt(&key, BACKUP_MAGIC.as_bytes(), plaintext_json)?;
     Ok(SingleFileBackup {
         format: BACKUP_MAGIC.to_owned(),
@@ -434,12 +437,20 @@ pub fn open_single_file_backup(passphrase: &str, backup: &SingleFileBackup) -> R
     if backup.format != BACKUP_MAGIC {
         bail!("unsupported backup format '{}'", backup.format);
     }
+    if backup.kdf_iters < MIN_PBKDF2_ITERS || backup.kdf_iters > MAX_PBKDF2_ITERS {
+        bail!(
+            "backup kdf_iters {} out of allowed range {}..={}",
+            backup.kdf_iters,
+            MIN_PBKDF2_ITERS,
+            MAX_PBKDF2_ITERS
+        );
+    }
     let salt = B64.decode(&backup.salt).context("decoding backup salt")?;
     let nonce = B64.decode(&backup.nonce).context("decoding backup nonce")?;
     let ct = B64
         .decode(&backup.ciphertext)
         .context("decoding backup ciphertext")?;
-    let key = derive_master_key(passphrase, &salt, backup.kdf_iters);
+    let key = Zeroizing::new(derive_master_key(passphrase, &salt, backup.kdf_iters));
     aes_gcm_decrypt(&key, &nonce, BACKUP_MAGIC.as_bytes(), &ct)
 }
 
@@ -763,6 +774,31 @@ impl Store {
     }
 
     pub fn upsert_vault_profile(&self, profile: &VaultProfile) -> Result<VaultProfile> {
+        if profile.kdf_iters < MIN_PBKDF2_ITERS || profile.kdf_iters > MAX_PBKDF2_ITERS {
+            bail!(
+                "kdf_iters {} out of allowed range {}..={}",
+                profile.kdf_iters,
+                MIN_PBKDF2_ITERS,
+                MAX_PBKDF2_ITERS
+            );
+        }
+        let salt = B64
+            .decode(profile.salt_b64.trim())
+            .context("invalid salt_b64")?;
+        if salt.len() < 16 {
+            bail!("vault KDF salt must be at least 16 bytes");
+        }
+        for (label, b64) in [
+            ("enc_private_nonce", profile.enc_private_nonce.as_str()),
+            ("key_check_nonce", profile.key_check_nonce.as_str()),
+        ] {
+            let decoded = B64
+                .decode(b64.trim())
+                .with_context(|| format!("invalid {label} base64"))?;
+            if decoded.len() != 12 {
+                bail!("{label} must decode to 12 bytes");
+            }
+        }
         let now = unix_now();
         let conn = self.conn().lock().expect("store mutex poisoned");
         conn.execute(
@@ -1033,6 +1069,25 @@ impl Store {
             input.agent_env_keys.unwrap_or_default()
         };
         let env_keys_json = serde_json::to_string(&agent_env_keys)?;
+
+        let nonce_raw = B64
+            .decode(input.nonce.trim())
+            .context("invalid vault item nonce base64")?;
+        if nonce_raw.len() != 12 {
+            bail!(
+                "vault item nonce must be 12 bytes (got {})",
+                nonce_raw.len()
+            );
+        }
+        let ct_raw = B64
+            .decode(input.ciphertext.trim())
+            .context("invalid vault item ciphertext base64")?;
+        if ct_raw.len() < 16 || ct_raw.len() > 2 * 1024 * 1024 {
+            bail!(
+                "vault item ciphertext length {} out of bounds",
+                ct_raw.len()
+            );
+        }
 
         let item_id = input
             .id
@@ -1513,8 +1568,8 @@ mod tests {
                     agent_policy: Some("never".into()),
                     agent_label: Some("My Bank".into()),
                     agent_env_keys: Some(vec!["BANK_PW".into()]),
-                    ciphertext: "Y2lwaGVydGV4dA==".into(),
-                    nonce: "bm9uY2UxMjM0NTY=".into(),
+                    ciphertext: "ZW5jcnlwdGVkX2NpcGhlcnRleHRfdGFn".into(),
+                    nonce: "bm9uY2UxMjM0NTY3".into(),
                     expected_rev: None,
                     device: Some("water".into()),
                 },
@@ -1539,7 +1594,7 @@ mod tests {
                     agent_label: Some("Stripe Prod".into()),
                     agent_env_keys: Some(vec!["STRIPE_API_KEY".into()]),
                     ciphertext: "ZW5jcnlwdGVkX2FwaV9rZXk=".into(),
-                    nonce: "bm9uY2UxMjM0NTY=".into(),
+                    nonce: "bm9uY2UxMjM0NTY3".into(),
                     expected_rev: None,
                     device: Some("water".into()),
                 },

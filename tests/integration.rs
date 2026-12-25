@@ -879,7 +879,7 @@ async fn encrypted_drive_chunks_delta_dedup_range_and_sync_crate_move() {
     // Inspect raw chunk files on disk: must start with CHUTE1 ciphertext and NEVER leak plaintext!
     let c2_hash = &node.chunk_hashes[1];
     let c2_disk = std::fs::read(srv.store.chunks_dir().join(&c2_hash[..2]).join(c2_hash)).unwrap();
-    assert!(c2_disk.starts_with(b"CHUTE1"));
+    assert!(c2_disk.starts_with(b"CHUTE2"));
     assert!(
         !c2_disk
             .windows(b"SECOND-CHUNK-SECRET-MARKER-9999".len())
@@ -1886,5 +1886,190 @@ async fn graceful_shutdown_drains_open_sse_streams_immediately() {
     assert!(
         state.presence.list_for_user(1).is_empty(),
         "presence map should be empty after SSE shutdown drain"
+    );
+}
+
+#[tokio::test]
+async fn security_headers_rate_limiting_cookie_share_and_vault_validation() {
+    let srv = spawn_server(10 * 1024 * 1024, None).await;
+    let http = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap();
+
+    // 1. Global HTTP security headers on / (Web UI hosting decrypted Vault) and /api/*
+    let root = http.get(format!("{}/", srv.base_url)).send().await.unwrap();
+    assert_eq!(root.status(), StatusCode::OK);
+    assert_eq!(
+        root.headers().get("x-content-type-options").unwrap(),
+        "nosniff"
+    );
+    assert_eq!(root.headers().get("x-frame-options").unwrap(), "DENY");
+    assert_eq!(
+        root.headers().get("referrer-policy").unwrap(),
+        "no-referrer"
+    );
+    assert!(root.headers().get("permissions-policy").is_some());
+    let csp = root
+        .headers()
+        .get("content-security-policy")
+        .unwrap()
+        .to_str()
+        .unwrap();
+    assert!(csp.contains("default-src 'self'"));
+    assert!(csp.contains("frame-ancestors 'none'"));
+
+    let info = http
+        .get(format!("{}/api/info", srv.base_url))
+        .header(AUTHORIZATION, format!("Bearer {}", srv.token))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(info.status(), StatusCode::OK);
+    assert_eq!(info.headers().get("cache-control").unwrap(), "no-store");
+    assert_eq!(
+        info.headers().get("x-content-type-options").unwrap(),
+        "nosniff"
+    );
+
+    // 2. Password-protected public share: POST unlock sets HttpOnly SameSite=Strict cookie
+    //    and serves file without leaking password in URL; brute-force attempts get 429.
+    let up = http
+        .put(format!(
+            "{}/api/drive/vault/file?path=secret.txt",
+            srv.base_url
+        ))
+        .header(AUTHORIZATION, format!("Bearer {}", srv.token))
+        .body("classified-data")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(up.status(), StatusCode::CREATED);
+    let share_res: Value = http
+        .post(format!("{}/api/shares", srv.base_url))
+        .header(AUTHORIZATION, format!("Bearer {}", srv.token))
+        .json(&json!({
+            "space": "vault",
+            "path": "secret.txt",
+            "password": "correct-share-password",
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let share_tok = share_res["share"]["token"].as_str().unwrap().to_owned();
+
+    // POST unlock with valid password -> 303 + HttpOnly SameSite=Strict cookie
+    let unlock = http
+        .post(format!("{}/s/{share_tok}", srv.base_url))
+        .header("x-real-ip", "198.51.100.10")
+        .form(&[("p", "correct-share-password")])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unlock.status(), StatusCode::SEE_OTHER);
+    let set_cookie = unlock
+        .headers()
+        .get("set-cookie")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_owned();
+    assert!(set_cookie.contains("HttpOnly"));
+    assert!(set_cookie.contains("SameSite=Strict"));
+    let cookie_pair = set_cookie.split(';').next().unwrap();
+
+    // Cookie grants download access with zero ?p= query string
+    let dl = http
+        .get(format!("{}/s/{share_tok}/download", srv.base_url))
+        .header("x-real-ip", "198.51.100.10")
+        .header("cookie", cookie_pair)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(dl.status(), StatusCode::OK);
+    assert_eq!(dl.bytes().await.unwrap().as_ref(), b"classified-data");
+
+    // 10 wrong share password guesses from another IP -> 11th returns 429 + Retry-After
+    for _ in 0..10 {
+        let bad = http
+            .post(format!("{}/s/{share_tok}", srv.base_url))
+            .header("x-real-ip", "198.51.100.99")
+            .form(&[("p", "wrong-guess")])
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bad.status(), StatusCode::UNAUTHORIZED);
+    }
+    let blocked = http
+        .post(format!("{}/s/{share_tok}", srv.base_url))
+        .header("x-real-ip", "198.51.100.99")
+        .form(&[("p", "correct-share-password")])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(blocked.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert!(blocked.headers().get("retry-after").is_some());
+
+    // 3. Failed Bearer auth throttling on /api/*
+    for _ in 0..30 {
+        let bad = http
+            .get(format!("{}/api/info", srv.base_url))
+            .header("x-real-ip", "203.0.113.7")
+            .header(AUTHORIZATION, "Bearer wrong-token")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bad.status(), StatusCode::UNAUTHORIZED);
+    }
+    let api_blocked = http
+        .get(format!("{}/api/info", srv.base_url))
+        .header("x-real-ip", "203.0.113.7")
+        .header(AUTHORIZATION, format!("Bearer {}", srv.token))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(api_blocked.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert!(api_blocked.headers().get("retry-after").is_some());
+
+    // 4. Vault KDF downgrade & malformed nonce/ciphertext rejection
+    let weak_profile = chute::vault::VaultProfile {
+        user_id: 1,
+        kdf_alg: "pbkdf2-sha256".into(),
+        kdf_iters: 1_000, // below MIN_PBKDF2_ITERS
+        salt_b64: "AAAAAAAAAAAAAAAAAAAAAA==".into(),
+        public_key_spki: "AAAA".into(),
+        enc_private_key: "AAAAAAAAAAAAAAAAAAAAAA==".into(),
+        enc_private_nonce: "AAAAAAAAAAAAAAAA".into(),
+        recovery_wrapped_mk: None,
+        recovery_nonce: None,
+        key_check_ct: "AAAAAAAAAAAAAAAAAAAAAA==".into(),
+        key_check_nonce: "AAAAAAAAAAAAAAAA".into(),
+        created_at: 0,
+        updated_at: 0,
+    };
+    assert!(srv.store.upsert_vault_profile(&weak_profile).is_err());
+
+    let vault = srv
+        .store
+        .create_vault(1, "Personal", "personal", "{}")
+        .unwrap();
+    let bad_nonce = chute::vault::UpsertVaultItemInput {
+        id: None,
+        kind: "login".into(),
+        agent_policy: None,
+        agent_label: None,
+        agent_env_keys: None,
+        ciphertext: "AAAAAAAAAAAAAAAAAAAAAA==".into(),
+        nonce: "AAAA".into(), // only 3 bytes, not 12
+        expected_rev: None,
+        device: None,
+    };
+    assert!(
+        srv.store
+            .upsert_vault_item(1, &vault.id, bad_nonce)
+            .is_err()
     );
 }

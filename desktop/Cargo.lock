@@ -774,6 +774,7 @@ dependencies = [
  "toml",
  "tracing",
  "tracing-subscriber",
+ "zeroize",
  "zip",
 ]
 
@@ -785,11 +786,13 @@ dependencies = [
  "base64 0.22.1",
  "chrono",
  "chute",
+ "libc",
  "rune",
  "rune-kit",
  "serde",
  "serde_json",
  "tokio",
+ "zeroize",
 ]
 
 [[package]]

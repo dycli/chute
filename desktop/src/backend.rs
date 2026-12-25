@@ -14,6 +14,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{Arc, RwLock, mpsc};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use zeroize::Zeroize;
 
 #[derive(Clone, Debug)]
 pub struct DecryptedVaultItem {
@@ -123,6 +124,16 @@ pub struct UnlockedVault {
     pub vaults: Vec<VaultSummary>,
     pub vault_keys: HashMap<String, [u8; 32]>,
     pub items: Vec<DecryptedVaultItem>,
+}
+
+impl Drop for UnlockedVault {
+    fn drop(&mut self) {
+        self.master_key.zeroize();
+        self.priv_pkcs8.zeroize();
+        for k in self.vault_keys.values_mut() {
+            k.zeroize();
+        }
+    }
 }
 
 impl UnlockedVault {
@@ -983,7 +994,7 @@ impl Backend {
         });
     }
 
-    pub fn unlock_vault(&self, password: String) {
+    pub fn unlock_vault(&self, mut password: String) {
         let client = self.client.clone();
         let tx = self.tx.clone();
         let waker = self.waker.read().ok().and_then(|g| g.clone());
@@ -992,6 +1003,7 @@ impl Backend {
                 .await
                 .map(Box::new)
                 .map_err(|e| e.to_string());
+            password.zeroize();
             let _ = tx.send(Update::VaultUnlocked(res));
             if let Some(w) = waker {
                 w();
@@ -999,7 +1011,7 @@ impl Backend {
         });
     }
 
-    pub fn refresh_vault_items(&self, priv_pkcs8: Vec<u8>) {
+    pub fn refresh_vault_items(&self, mut priv_pkcs8: Vec<u8>) {
         let client = self.client.clone();
         let tx = self.tx.clone();
         let waker = self.waker.read().ok().and_then(|g| g.clone());
@@ -1008,6 +1020,7 @@ impl Backend {
                 .await
                 .map(|(_, _, items)| items)
                 .map_err(|e| e.to_string());
+            priv_pkcs8.zeroize();
             let _ = tx.send(Update::VaultItemsRefreshed(res));
             if let Some(w) = waker {
                 w();
