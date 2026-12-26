@@ -12,6 +12,7 @@ use tokio::fs::File;
 use tokio::io::AsyncWriteExt;
 
 pub const INLINE_TEXT_MAX_BYTES: usize = 256 * 1024;
+pub const LIST_INLINE_TEXT_MAX_BYTES: usize = 16 * 1024;
 pub const MAX_PREVIEW_CHARS: usize = 200;
 const MAX_FILENAME_CHARS: usize = 180;
 
@@ -561,11 +562,14 @@ impl Store {
             .filter(|s| !s.is_empty())
             .map(|s| format!("%{}%", escape_like(&s.to_lowercase())));
 
+        let max_inline = LIST_INLINE_TEXT_MAX_BYTES as i64;
         let mut items = Vec::new();
         match (before, q) {
             (Some(before_id), Some(pattern)) => {
                 let mut stmt = conn.prepare(
-                    "SELECT id, kind, mime, filename, size, sha256, preview, source_device, target_device, created_at, expires_at
+                    "SELECT id, kind, mime, filename, size, sha256, preview,
+                            CASE WHEN kind IN ('text', 'url') AND text_body IS NOT NULL AND LENGTH(CAST(text_body AS BLOB)) <= ?5 THEN text_body ELSE NULL END,
+                            source_device, target_device, created_at, expires_at
                      FROM items
                      WHERE owner_id = ?1
                        AND id < ?2
@@ -577,7 +581,7 @@ impl Store {
                      LIMIT ?4",
                 )?;
                 let rows = stmt.query_map(
-                    params![owner_id, before_id, pattern, limit],
+                    params![owner_id, before_id, pattern, limit, max_inline],
                     row_to_meta_list,
                 )?;
                 for row in rows {
@@ -586,20 +590,27 @@ impl Store {
             }
             (Some(before_id), None) => {
                 let mut stmt = conn.prepare(
-                    "SELECT id, kind, mime, filename, size, sha256, preview, source_device, target_device, created_at, expires_at
+                    "SELECT id, kind, mime, filename, size, sha256, preview,
+                            CASE WHEN kind IN ('text', 'url') AND text_body IS NOT NULL AND LENGTH(CAST(text_body AS BLOB)) <= ?4 THEN text_body ELSE NULL END,
+                            source_device, target_device, created_at, expires_at
                      FROM items
                      WHERE owner_id = ?1 AND id < ?2
                      ORDER BY id DESC
                      LIMIT ?3",
                 )?;
-                let rows = stmt.query_map(params![owner_id, before_id, limit], row_to_meta_list)?;
+                let rows = stmt.query_map(
+                    params![owner_id, before_id, limit, max_inline],
+                    row_to_meta_list,
+                )?;
                 for row in rows {
                     items.push(row?);
                 }
             }
             (None, Some(pattern)) => {
                 let mut stmt = conn.prepare(
-                    "SELECT id, kind, mime, filename, size, sha256, preview, source_device, target_device, created_at, expires_at
+                    "SELECT id, kind, mime, filename, size, sha256, preview,
+                            CASE WHEN kind IN ('text', 'url') AND text_body IS NOT NULL AND LENGTH(CAST(text_body AS BLOB)) <= ?4 THEN text_body ELSE NULL END,
+                            source_device, target_device, created_at, expires_at
                      FROM items
                      WHERE owner_id = ?1
                        AND (LOWER(preview) LIKE ?2 ESCAPE '\\'
@@ -609,20 +620,26 @@ impl Store {
                      ORDER BY id DESC
                      LIMIT ?3",
                 )?;
-                let rows = stmt.query_map(params![owner_id, pattern, limit], row_to_meta_list)?;
+                let rows = stmt.query_map(
+                    params![owner_id, pattern, limit, max_inline],
+                    row_to_meta_list,
+                )?;
                 for row in rows {
                     items.push(row?);
                 }
             }
             (None, None) => {
                 let mut stmt = conn.prepare(
-                    "SELECT id, kind, mime, filename, size, sha256, preview, source_device, target_device, created_at, expires_at
+                    "SELECT id, kind, mime, filename, size, sha256, preview,
+                            CASE WHEN kind IN ('text', 'url') AND text_body IS NOT NULL AND LENGTH(CAST(text_body AS BLOB)) <= ?3 THEN text_body ELSE NULL END,
+                            source_device, target_device, created_at, expires_at
                      FROM items
                      WHERE owner_id = ?1
                      ORDER BY id DESC
                      LIMIT ?2",
                 )?;
-                let rows = stmt.query_map(params![owner_id, limit], row_to_meta_list)?;
+                let rows =
+                    stmt.query_map(params![owner_id, limit, max_inline], row_to_meta_list)?;
                 for row in rows {
                     items.push(row?);
                 }
@@ -1087,19 +1104,23 @@ fn escape_like(input: &str) -> String {
 }
 
 fn row_to_meta_list(r: &rusqlite::Row<'_>) -> rusqlite::Result<ItemMeta> {
+    let kind: String = r.get(1)?;
+    let text_body: Option<String> = r.get(7)?;
+    let text = text_body
+        .filter(|t| (kind == "text" || kind == "url") && t.len() <= LIST_INLINE_TEXT_MAX_BYTES);
     Ok(ItemMeta {
         id: r.get(0)?,
-        kind: r.get(1)?,
+        kind,
         mime: r.get(2)?,
         filename: r.get(3)?,
         size: r.get::<_, i64>(4)?.max(0) as u64,
         sha256: r.get(5)?,
         preview: r.get(6)?,
-        text: None,
-        source_device: r.get(7)?,
-        target_device: r.get(8)?,
-        created_at: r.get(9)?,
-        expires_at: r.get(10)?,
+        text,
+        source_device: r.get(8)?,
+        target_device: r.get(9)?,
+        created_at: r.get(10)?,
+        expires_at: r.get(11)?,
     })
 }
 
@@ -1283,5 +1304,30 @@ mod tests {
         assert_eq!(pruned, 1);
         assert!(!blob_disk_path.exists());
         assert_eq!(store.list_items(50, None, None).unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn list_items_returns_full_inline_text_without_preview_truncation() {
+        let tmp = TempDir::new().unwrap();
+        let store = Store::open(tmp.path(), 86400, 86400).unwrap();
+
+        let multiline = format!("line 1\n{}\nline 3", "x".repeat(350));
+        let o1 = store
+            .store_text(multiline.clone(), None, None, None, "dev1".into())
+            .await
+            .unwrap();
+        assert!(o1.item.preview.ends_with('…'));
+
+        let large = "y".repeat(LIST_INLINE_TEXT_MAX_BYTES + 1024);
+        let o2 = store
+            .store_text(large.clone(), None, None, None, "dev1".into())
+            .await
+            .unwrap();
+
+        let list = store.list_items(50, None, None).unwrap();
+        let m_large = list.iter().find(|i| i.id == o2.item.id).unwrap();
+        let m_med = list.iter().find(|i| i.id == o1.item.id).unwrap();
+        assert_eq!(m_med.text.as_deref(), Some(multiline.as_str()));
+        assert!(m_large.text.is_none());
     }
 }

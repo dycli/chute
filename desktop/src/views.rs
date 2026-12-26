@@ -544,7 +544,7 @@ fn drop_view(s: &Ui, t: &Theme) -> El {
                 .filename
                 .clone()
                 .unwrap_or_else(|| format!("drop-{id}.png"));
-            let text_val = item.text.clone().unwrap_or_else(|| item.preview.clone());
+            let cached_text = item.text.clone();
             let dims = thumb
                 .and_then(|im| im.size())
                 .map(|[w, h]| format!(" · {w}×{h}"))
@@ -598,19 +598,23 @@ fn drop_view(s: &Ui, t: &Theme) -> El {
                         .build(&t.kit),
                 );
             } else {
-                let copy_val = text_val.clone();
+                let copy_cached = cached_text.clone();
                 acts = acts.child(
                     Button::new("Copy")
                         .variant(ButtonVariant::Outline)
-                        .on_press(move |u: &mut Ui| u.copy_secret(&copy_val, "Drop item", 0))
+                        .on_press(move |u: &mut Ui| {
+                            u.backend.copy_drop_text(id, copy_cached.clone())
+                        })
                         .build(&t.kit),
                 );
                 if is_url {
-                    let open_val = text_val.clone();
+                    let open_cached = cached_text.clone();
                     acts = acts.child(
                         Button::new("Open")
                             .variant(ButtonVariant::Ghost)
-                            .on_press(move |_: &mut Ui| backend::open_external(&open_val))
+                            .on_press(move |u: &mut Ui| {
+                                u.backend.open_drop_url(id, open_cached.clone())
+                            })
                             .build(&t.kit),
                     );
                 }
@@ -1825,9 +1829,10 @@ fn quick_view(s: &Ui, t: &Theme) -> El {
         .take(5)
     {
         let is_img = backend::is_image_item(item);
-        let img_key = Ui::drop_image_key(item.id);
+        let item_id = item.id;
+        let img_key = Ui::drop_image_key(item_id);
         let thumb = is_img.then(|| s.image_thumbs.get(&img_key)).flatten();
-        let copy_val = item.text.clone().unwrap_or_else(|| item.preview.clone());
+        let copy_cached = item.text.clone();
 
         let mut left = row().gap(9.0).items_center().grow(1.0);
         if let Some(im) = thumb {
@@ -1857,7 +1862,7 @@ fn quick_view(s: &Ui, t: &Theme) -> El {
         } else {
             Button::new("Copy")
                 .variant(ButtonVariant::Outline)
-                .on_press(move |u: &mut Ui| u.copy_secret(&copy_val, "Drop item", 0))
+                .on_press(move |u: &mut Ui| u.backend.copy_drop_text(item_id, copy_cached.clone()))
                 .build(&t.kit)
         };
 

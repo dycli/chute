@@ -436,6 +436,71 @@ impl Backend {
         });
     }
 
+    pub fn copy_drop_text(&self, id: i64, cached: Option<String>) {
+        if let Some(val) = cached {
+            match copy_text(&val, 0) {
+                Ok(()) => {
+                    let _ = self.tx.send(Update::Toast("Copied Drop item".into()));
+                }
+                Err(e) => {
+                    let _ = self.tx.send(Update::Error(format!("Copy failed: {e}")));
+                }
+            }
+            if let Some(w) = self.waker.read().ok().and_then(|g| g.clone()) {
+                w();
+            }
+            return;
+        }
+        let client = self.client.clone();
+        let tx = self.tx.clone();
+        let waker = self.waker.read().ok().and_then(|g| g.clone());
+        self.rt.spawn(async move {
+            match client.download_bytes(id).await {
+                Ok(bytes) => {
+                    let val = String::from_utf8_lossy(&bytes).into_owned();
+                    match copy_text(&val, 0) {
+                        Ok(()) => {
+                            let _ = tx.send(Update::Toast("Copied Drop item".into()));
+                        }
+                        Err(e) => {
+                            let _ = tx.send(Update::Error(format!("Copy failed: {e}")));
+                        }
+                    }
+                }
+                Err(e) => {
+                    let _ = tx.send(Update::Error(format!("Copy failed: {e}")));
+                }
+            }
+            if let Some(w) = waker {
+                w();
+            }
+        });
+    }
+
+    pub fn open_drop_url(&self, id: i64, cached: Option<String>) {
+        if let Some(val) = cached {
+            open_external(&val);
+            return;
+        }
+        let client = self.client.clone();
+        let tx = self.tx.clone();
+        let waker = self.waker.read().ok().and_then(|g| g.clone());
+        self.rt.spawn(async move {
+            match client.download_bytes(id).await {
+                Ok(bytes) => {
+                    let val = String::from_utf8_lossy(&bytes).into_owned();
+                    open_external(val.trim());
+                }
+                Err(e) => {
+                    let _ = tx.send(Update::Error(format!("Open failed: {e}")));
+                    if let Some(w) = waker {
+                        w();
+                    }
+                }
+            }
+        });
+    }
+
     pub fn download_drop_file(&self, id: i64, filename: String) {
         let client = self.client.clone();
         let target_dir = self
