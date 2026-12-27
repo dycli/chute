@@ -1,6 +1,8 @@
 /target
 /result
 /result-*
+/extension/dist
+/site
 /android/.gradle
 /android/build
 /android/app/build
